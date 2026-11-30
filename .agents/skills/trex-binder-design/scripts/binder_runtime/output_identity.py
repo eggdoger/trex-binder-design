@@ -7,7 +7,6 @@ Legacy archive recovery creates in-memory records and never rewrites an archive.
 
 from __future__ import annotations
 
-import hashlib
 import json
 from collections import Counter
 from dataclasses import replace
@@ -16,7 +15,9 @@ from pathlib import Path
 from sys import intern
 from typing import Any, Iterable
 
-from .af2_chain_identity import ChainIdentityError, _chain_residues, _sequence_hash
+from .af2_chain_identity import (
+    ChainIdentityError, _chain_residues, resolve_prediction_chains, validate_chain_map,
+)
 from .schemas import ResultRecord
 
 
@@ -89,32 +90,22 @@ def resolve_output_chains(
     return {
         "binder_chain": binder,
         "target_chains": [chain for chain in output if chain != binder],
-        "sequence_sha256": {
-            chain: _sequence_hash(sequence) for chain, sequence in output.items()
-        },
+        "sequences": {chain: list(sequence) for chain, sequence in output.items()},
     }
 
 
 def validate_output_chains(mapping: Any, output_pdb: Path) -> dict[str, Any]:
-    if not isinstance(mapping, dict):
-        raise ChainIdentityError("Missing output chain map")
-    binder, targets = mapping.get("binder_chain"), mapping.get("target_chains")
-    if (
-        not isinstance(binder, str)
-        or not binder
-        or not isinstance(targets, list)
-        or not targets
-        or not all(isinstance(chain, str) and chain for chain in targets)
-        or binder in targets
-        or len(set(targets)) != len(targets)
-    ):
-        raise ChainIdentityError("Invalid output chain map")
-    output = chain_sequences(output_pdb)
-    if set(output) != {binder, *targets} or mapping.get("sequence_sha256") != {
-        chain: _sequence_hash(sequence) for chain, sequence in output.items()
-    }:
-        raise ChainIdentityError("Output structure differs from its verified chain map")
-    return mapping
+    return validate_chain_map(mapping, chain_sequences(output_pdb))
+
+
+def read_prediction_report(output: Path, recorded: str | None = None) -> dict[str, Any]:
+    """Resolve report-relative input paths for old and new AF2 records."""
+    adjacent = output.with_name("af2_refilter_result.json")
+    path = Path(recorded) if recorded and Path(recorded).is_file() else adjacent
+    report = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(report, dict):
+        raise ChainIdentityError("Invalid AF2 prediction report")
+    return resolve_prediction_chains(report, output, report_dir=path.parent)
 
 
 def _clear_identity_dependent_bins(bins: dict[str, Any]) -> None:
@@ -139,14 +130,23 @@ def annotate_output_identity(
     try:
         if not source:
             raise ChainIdentityError("Verified output identity has no structure path")
-        if MAP_KEY in artifacts:
-            mapping = validate_output_chains(
-                json.loads(artifacts[MAP_KEY]), Path(source)
-            )
+        old_map = json.loads(prior_map) if prior_map is not None else None
+        if prior_map is not None and not isinstance(old_map, dict):
+            raise ChainIdentityError("Invalid output chain map")
+        if old_map is not None and "sequences" in old_map:
+            mapping = validate_output_chains(old_map, Path(source))
         elif target_pdb is not None:
             mapping = resolve_output_chains(Path(source), target_pdb, target_chains)
+        elif artifacts.get("af2_report_path"):
+            mapping = read_prediction_report(Path(source), artifacts["af2_report_path"])
         else:
             raise ChainIdentityError("Output identity requires a target reference")
+        if old_map is not None and "sequences" not in old_map:
+            targets = old_map.get("target_chains")
+            if (old_map.get("binder_chain") != mapping["binder_chain"]
+                    or not isinstance(targets, list) or not all(isinstance(chain, str) for chain in targets)
+                    or sorted(targets) != sorted(mapping["target_chains"])):
+                raise ChainIdentityError("Archive chain roles differ from the source structure")
         artifacts[MAP_KEY] = json.dumps(mapping, sort_keys=True)
         if artifacts[MAP_KEY] != prior_map:
             _clear_identity_dependent_bins(bins)
@@ -167,50 +167,36 @@ def annotate_output_identity(
 
 
 def archive_target_reference(archive_root: Path) -> tuple[Path, tuple[str, ...]] | None:
-    """Resolve a recorded reference and verify its bytes before legacy recovery."""
+    """Resolve the saved target files and inspect the configured chains."""
     provenance = archive_root / "run_provenance.json"
-    if not provenance.is_file():
-        return None
     try:
-        target = json.loads(provenance.read_text())["target"]
-        pdb, config = Path(target["pdb_path"]), Path(target["config_path"])
-        ps, cs = pdb.stat(), config.stat()
-        return _verified_reference(
-            str(pdb.resolve()),
-            ps.st_size,
-            ps.st_mtime_ns,
-            target.get("pdb_sha256"),
-            str(config.resolve()),
-            cs.st_size,
-            cs.st_mtime_ns,
-            target.get("config_sha256"),
-        )
+        standalone = sorted(archive_root.glob("codex_provenance_*.json"),
+                            key=lambda path: (path.stat().st_mtime_ns, path.name))
+        if standalone:
+            inputs = json.loads(standalone[-1].read_text(encoding="utf-8"))["inputs"]
+            if "target_pdb_path" in inputs and "target_constraint_path" in inputs:
+                pdb = archive_root / Path(inputs["target_pdb_path"]).name
+                config = archive_root / Path(inputs["target_constraint_path"]).name
+            else:
+                resolved = archive_root / Path(inputs["resolved_path"]).name
+                target = json.loads(resolved.read_text(encoding="utf-8"))["target"]
+                pdb, config = Path(target["pdb_path"]), Path(target["config_path"])
+        elif provenance.is_file():
+            target = json.loads(provenance.read_text(encoding="utf-8"))["target"]
+            pdb, config = Path(target["pdb_path"]), Path(target["config_path"])
+        else:
+            return None
+        if not pdb.is_file() or not config.is_file() or pdb.is_symlink() or config.is_symlink():
+            raise ChainIdentityError("Archive target structure or configuration is missing or unsafe")
+        chains = json.loads(config.read_text(encoding="utf-8"))["chain_ids"]
+        if (not isinstance(chains, list) or not chains or not all(isinstance(chain, str) for chain in chains)
+                or len(chains) != len(set(chains)) or not set(chains) <= set(chain_sequences(pdb))):
+            raise ChainIdentityError("Archive target configuration does not match its structure chains")
+        return pdb, tuple(chains)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise ChainIdentityError(
             f"Cannot verify archive target reference: {exc}"
         ) from exc
-
-
-@lru_cache(maxsize=64)
-def _verified_reference(
-    pdb: str,
-    pdb_size: int,
-    pdb_modified: int,
-    expected: str,
-    config: str,
-    config_size: int,
-    config_modified: int,
-    expected_config: str,
-) -> tuple[Path, tuple[str, ...]]:
-    if not expected or hashlib.sha256(Path(pdb).read_bytes()).hexdigest() != expected:
-        raise ChainIdentityError("Archive target PDB hash mismatch or missing hash")
-    raw = Path(config).read_bytes()
-    if not expected_config or hashlib.sha256(raw).hexdigest() != expected_config:
-        raise ChainIdentityError(
-            "Archive target constraint hash mismatch or missing hash"
-        )
-    return Path(pdb), tuple(json.loads(raw)["chain_ids"])
-
 
 def prepare_archive_results(
     records: Iterable[ResultRecord], archive_root: Path

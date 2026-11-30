@@ -16,6 +16,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shlex
 import signal
 import shutil
@@ -27,7 +28,7 @@ import threading
 from dataclasses import replace as dc_replace
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from .decisions import DecisionAborted, DecisionProvider, EvaluationOnlyRequested
 from .archive import Archive
@@ -80,6 +81,11 @@ from .campaign.runtime import (
     worker_timeout_reason as _worker_timeout_reason,
 )
 from .campaign.controller_args import parse_controller_args
+from .validation import (
+    AF2_RUNTIME_IMPORT_CHECK,
+    PROTEINMPNN_RUNTIME_IMPORT_CHECK,
+    probe_backend_runtime_imports,
+)
 from .execution.circuit_breaker import (
     FamilyCircuitBreakerDependencies,
     FamilyCircuitBreakerRequest,
@@ -3258,21 +3264,12 @@ def _latest_launch_decisions_for_pending(
 
 
 def _tick_sort_value(tick_id: str | None) -> int:
-    """Parse v7rNNN-style tick ids for ordering; unknown ticks sort oldest."""
-    s = str(tick_id or "")
-    pos = s.rfind("r")
-    if pos < 0:
-        return -1
-    digits = []
-    for ch in s[pos + 1 :]:
-        if ch.isdigit():
-            digits.append(ch)
-        elif digits:
-            break
-    if not digits:
+    """Return the round from a controller round or probe tick."""
+    match = re.fullmatch(r"v7(?:r|probe)([0-9]+)", str(tick_id or ""))
+    if match is None:
         return -1
     try:
-        return int("".join(digits))
+        return int(match[1])
     except ValueError:
         return -1
 
@@ -4485,39 +4482,14 @@ def _require_p2_runtime_available(
         raise SystemExit(f"[controller][FATAL] AF2 parameter directory is missing: {paths.af2_data_dir}")
     if require_proteinmpnn and not paths.proteinmpnn_weights.is_file():
         raise SystemExit(f"[controller][FATAL] ProteinMPNN weights are missing: {paths.proteinmpnn_weights}")
-    probes: dict[Path, list[str]] = {}
-    if require_af2:
-        probes.setdefault(paths.af2_python, []).extend(["jax", "colabdesign"])
-    if require_proteinmpnn:
-        probes.setdefault(paths.proteinmpnn_python, []).append("torch")
-    outputs = []
-    for python, modules in probes.items():
-        if not python.is_file() or not os.access(python, os.X_OK):
-            raise SystemExit(f"[controller][FATAL] backend Python is not executable: {python}")
-        probe = (
-            "import importlib,sys;"
-            f"mods={modules!r};"
-            "[importlib.import_module(m) for m in mods];"
-            "print('executable='+sys.executable);"
-            "print('prefix='+sys.prefix);"
-            "print('modules='+','.join(mods))"
-        )
-        env = _isolated_env_for_subprocess(python.parent.parent)
-        env["PYTHONPATH"] = f"{paths.repo_root}:{paths.community_models_root}:" + env.get("PYTHONPATH", "")
-        env["CUDA_VISIBLE_DEVICES"] = ""
-        try:
-            completed = subprocess.run(
-                [str(python), "-c", probe], env=env,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, timeout=max(1.0, float(timeout_s)), check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise SystemExit(f"[controller][FATAL] backend import check failed for {python}: {type(exc).__name__}: {exc}") from exc
-        output = (completed.stdout or "").strip()
-        if completed.returncode:
-            raise SystemExit(f"[controller][FATAL] backend import check exited {completed.returncode} for {python}: {output[-4000:]}")
-        outputs.append(output)
-    return "\n".join(outputs)
+    checks = probe_backend_runtime_imports(
+        paths, require_af2=require_af2, require_proteinmpnn=require_proteinmpnn,
+        timeout_s=timeout_s,
+    )
+    failures = [check.detail for check in checks if not check.passed]
+    if failures:
+        raise SystemExit("[controller][FATAL] " + " | ".join(failures))
+    return "\n".join(check.detail for check in checks)
 
 
 
@@ -4630,6 +4602,7 @@ def _run_controller(
     runtime_paths: RuntimePaths | None = None,
     loop_config: ControllerLoopConfig | None = None,
     decision_provider: DecisionProvider | None = None,
+    backend_runtime_preflight: Mapping[str, str] | None = None,
     stop_requested=None,
 ) -> int | None:
     args = parse_controller_args(argv)
@@ -4771,11 +4744,21 @@ def _run_controller(
         cfg, active_runtime_paths, target=target,
         target_pdb=Path(args.target_pdb), enabled_families=enabled_backend_families,
     )
-    p2_runtime = _require_p2_runtime_available(
-        require_af2="structure_refilter" in enabled_backend_families,
-        require_proteinmpnn="proteinmpnn_redesign" in enabled_backend_families,
-        runtime_paths=active_runtime_paths,
-    )
+    require_af2 = "structure_refilter" in enabled_backend_families
+    require_proteinmpnn = "proteinmpnn_redesign" in enabled_backend_families
+    required_import_checks = [name for enabled, name in (
+        (require_af2, AF2_RUNTIME_IMPORT_CHECK),
+        (require_proteinmpnn, PROTEINMPNN_RUNTIME_IMPORT_CHECK),
+    ) if enabled]
+    if backend_runtime_preflight is not None and all(
+        name in backend_runtime_preflight for name in required_import_checks
+    ):
+        p2_runtime = "\n".join(backend_runtime_preflight[name] for name in required_import_checks)
+    else:
+        p2_runtime = _require_p2_runtime_available(
+            require_af2=require_af2, require_proteinmpnn=require_proteinmpnn,
+            runtime_paths=active_runtime_paths,
+        )
     if p2_runtime:
         print(
             "[v7_controller] AF2/ProteinMPNN runtime preflight=ok "
@@ -5756,6 +5739,7 @@ def main(
     runtime_paths: RuntimePaths | None = None,
     loop_config: ControllerLoopConfig | None = None,
     decision_provider: DecisionProvider | None = None,
+    backend_runtime_preflight: Mapping[str, str] | None = None,
 ) -> int | None:
     """Run one controller and release its archive lease on every Python exit."""
     args = parse_controller_args(argv)
@@ -5780,6 +5764,7 @@ def main(
                 signal.signal(signum, signal_requested)
         return _run_controller(argv, runtime_paths=runtime_paths,
                                loop_config=loop_config, decision_provider=decision_provider,
+                               backend_runtime_preflight=backend_runtime_preflight,
                                stop_requested=check_stop)
     finally:
         for signum, previous in previous_handlers.items():

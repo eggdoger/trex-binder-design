@@ -146,7 +146,6 @@ class ResolvedCampaign:
     target: ResolvedTarget
     source_path: Path
     source_content: bytes = field(repr=False, compare=False)
-    source_sha256: str
     effective_families: tuple[str, ...]
     resolution_notes: tuple[str, ...] = ()
 
@@ -206,7 +205,6 @@ class ResolvedCampaign:
             "campaign": {
                 "name": self.config.name,
                 "source_path": str(self.source_path),
-                "source_sha256": self.source_sha256,
                 "resolution_notes": list(self.resolution_notes),
             },
             "target": self.target.as_json(),

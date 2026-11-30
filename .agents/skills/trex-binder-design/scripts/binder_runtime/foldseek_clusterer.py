@@ -16,7 +16,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from .af2_chain_identity import resolve_prediction_chains, validate_prediction_chains
+from .af2_chain_identity import validate_prediction_chains
 from .schemas import ResultRecord
 from .output_identity import MAP_KEY, STATUS_KEY, validate_output_chains
 
@@ -91,18 +91,16 @@ def _record_binder_chain(r: ResultRecord, default: str = "B") -> str:
         if path is None:
             return ""
         try:
-            if art.get("af2_prediction_chains"):
-                mapping = validate_prediction_chains(
-                    json.loads(art["af2_prediction_chains"]), path,
-                )
+            saved = json.loads(art["af2_prediction_chains"]) if art.get("af2_prediction_chains") else None
+            if saved is not None and not isinstance(saved, dict):
+                return ""
+            if saved is not None and "sequences" in saved:
+                mapping = validate_prediction_chains(saved, path)
             else:
-                report_path = Path(art.get("af2_report_path") or path.with_name("af2_refilter_result.json"))
-                if not report_path.is_file():
-                    report_path = path.with_name("af2_refilter_result.json")
-                report = json.loads(report_path.read_text())
-                if not isinstance(report, dict):
+                from .output_identity import read_prediction_report
+                mapping = read_prediction_report(path, art.get("af2_report_path"))
+                if saved is not None and saved.get("binder_chain") != mapping["binder_chain"]:
                     return ""
-                mapping = resolve_prediction_chains(report, path, report_dir=report_path.parent)
             return mapping["binder_chain"]
         except (OSError, ValueError, TypeError):
             return ""

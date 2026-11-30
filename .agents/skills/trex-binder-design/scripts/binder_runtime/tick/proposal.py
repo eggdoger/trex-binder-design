@@ -11,7 +11,7 @@ from ..capability_registry import default_registry
 from ..critic import CriticCallConfig
 from ..critic_guard import critic_guard_record, deterministic_critic
 from ..decisions import DecisionAborted
-from ..planner import PlannerCallConfig, build_user_prompt, planner_system_prompt
+from ..planner import PlannerCallConfig
 from ..runtime_admission import budget_admissible_families
 from ..schemas import (
     EvidenceSummary,
@@ -114,15 +114,6 @@ def run_proposal_phase(
     active_hypothesis_payloads = [
         to_jsonable(hypothesis) for hypothesis in request.active_hypotheses
     ]
-    planner_user_payload = build_user_prompt(
-        request.evidence,
-        active_hypothesis_payloads,
-        list(seed_action_families),
-        available_families=list(available_families),
-        recent_critic_flags=recent_critic_flags,
-    )
-    planner_prompt_text = planner_system_prompt() + "\n" + planner_user_payload
-
     planner_started_at = clock()
     if request.reuse_prior_plan:
         planner_output = PlannerOutput(
@@ -153,7 +144,6 @@ def run_proposal_phase(
             "planner",
             tick_id=request.tick_id,
             cfg_model=request.planner_config.model,
-            prompt_text=planner_prompt_text,
             raw_text=planner_output.raw_text,
             valid=planner_output.valid,
             fail_reason=planner_output.fail_reason,

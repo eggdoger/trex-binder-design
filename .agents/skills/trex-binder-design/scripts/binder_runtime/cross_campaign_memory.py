@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import os
 from functools import lru_cache
@@ -12,14 +11,6 @@ from typing import Any
 
 
 ENV_NAME = "TREX_CROSS_CAMPAIGN_MEMORY"
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def _memory_path_from_env() -> Path | None:
@@ -35,6 +26,8 @@ def _load_memory(path_text: str) -> tuple[dict[str, Any], dict[str, Any]]:
     if not path.is_file():
         raise FileNotFoundError(f"{ENV_NAME} points to missing file: {path}")
     data = json.loads(path.read_text())
+    if not isinstance(data, dict):
+        raise ValueError(f"{ENV_NAME} must contain a JSON object")
     if data.get("schema_version") != "cross-campaign-memory-v3":
         raise ValueError(
             f"{ENV_NAME} must point to cross-campaign-memory-v3 JSON, got "
@@ -43,11 +36,9 @@ def _load_memory(path_text: str) -> tuple[dict[str, Any], dict[str, Any]]:
     for key in ("scope", "usage_contract", "stable_core", "contextual_design_memory"):
         if key not in data:
             raise ValueError(f"{ENV_NAME} missing required top-level key: {key}")
-    digest = _sha256(path)
     meta = {
         "enabled": True,
         "path": str(path),
-        "sha256": digest,
         "schema_version": data.get("schema_version"),
         "historical_campaign_count": (data.get("scope") or {}).get("historical_campaign_count"),
         "assembled_token_count": (data.get("retrieval_metadata") or {}).get("assembled_token_count"),
@@ -57,7 +48,7 @@ def _load_memory(path_text: str) -> tuple[dict[str, Any], dict[str, Any]]:
 
 
 def cross_campaign_memory_metadata(path: Path | str) -> dict[str, Any]:
-    """Validate a memory artifact and return its content identity."""
+    """Validate a memory artifact and return its source and schema."""
 
     _, metadata = _load_memory(str(Path(path).expanduser().resolve()))
     return copy.deepcopy(metadata)
@@ -66,18 +57,13 @@ def cross_campaign_memory_metadata(path: Path | str) -> dict[str, Any]:
 def cross_campaign_memory_for_prompt() -> dict[str, Any] | None:
     """Return a copy of the validated LLM-facing memory, or None when disabled.
 
-    The prompt never receives the filesystem path. The path and SHA are kept in
-    prompt audit only, so memory-enabled runs are traceable without leaking local
-    paths into the model context.
+    The local filesystem path is recorded in the prompt audit.
     """
     path = _memory_path_from_env()
     if path is None:
         return None
-    data, meta = _load_memory(str(path))
-    payload = copy.deepcopy(data)
-    payload.setdefault("source", {})
-    payload["source"]["sha256"] = meta["sha256"]
-    return payload
+    data, _ = _load_memory(str(path))
+    return copy.deepcopy(data)
 
 
 def cross_campaign_memory_prompt_audit() -> dict[str, Any] | None:

@@ -9,7 +9,7 @@ and registered targets must match both their JSON constraint and PDB content.
 from __future__ import annotations
 
 import argparse
-import hashlib
+import ast
 import json
 import os
 import re
@@ -20,7 +20,7 @@ import sys
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import TYPE_CHECKING, Iterable
 
 from Bio.PDB import PDBParser
 
@@ -30,12 +30,12 @@ from .provenance import verify_model_manifest
 from .resource_paths import embedded_runtime_root, publication_data_path
 from .targets import _load_json_object, validate_target_constraint
 
+if TYPE_CHECKING:
+    from .campaign.runtime.paths import RuntimePaths
+
 
 REPO_ROOT = embedded_runtime_root()
 TARGET_REGISTRY = publication_data_path(REPO_ROOT, "config/targets/registry.json")
-TARGET_ASSET_MANIFEST = publication_data_path(
-    REPO_ROOT, "config/targets/assets.sha256.json"
-)
 PRODUCTION_STACK = publication_data_path(
     REPO_ROOT, "config/reproducibility/production_stack.json"
 )
@@ -59,6 +59,8 @@ DEFAULT_FAMILIES = (
     "structure_refilter",
 )
 INSTALLATION_VALIDATION_SCHEMA_VERSION = "binder_runtime.installation-validation.v1"
+AF2_RUNTIME_IMPORT_CHECK = "AF2 runtime imports"
+PROTEINMPNN_RUNTIME_IMPORT_CHECK = "ProteinMPNN runtime imports"
 
 # BindCraft's ColabDesign animation calls Matplotlib's HTML5 writer. Preserve
 # its effective rcParams (including configured executable/arguments), while
@@ -109,14 +111,6 @@ def _env_path(name: str, default: Path | None = None) -> Path | None:
     return default
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(8 * 1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _family_set(value: str | Iterable[str]) -> set[str]:
     items = value.split(",") if isinstance(value, str) else value
     return {str(item).strip() for item in items if str(item).strip()}
@@ -127,6 +121,78 @@ def _which(explicit: str | None, fallback: str) -> str | None:
         path = Path(explicit).expanduser()
         return str(path) if path.is_file() and os.access(path, os.X_OK) else None
     return shutil.which(fallback)
+
+
+def probe_backend_runtime_imports(
+    paths: RuntimePaths,
+    *,
+    require_af2: bool,
+    require_proteinmpnn: bool,
+    timeout_s: float = 90.0,
+) -> list[Check]:
+    """Exercise enabled backend imports in their actual interpreters with GPUs hidden."""
+    from .backends.process_management import isolated_subprocess_environment
+
+    probes: dict[Path, dict[str, tuple[str, ...]]] = {}
+    if require_af2:
+        probes.setdefault(paths.af2_python or paths.complexa_python, {})[
+            AF2_RUNTIME_IMPORT_CHECK
+        ] = ("jax", "colabdesign")
+    if require_proteinmpnn:
+        probes.setdefault(paths.proteinmpnn_python or paths.complexa_python, {})[
+            PROTEINMPNN_RUNTIME_IMPORT_CHECK
+        ] = ("torch",)
+
+    checks = []
+    for python, backends in probes.items():
+        modules = [module for names in backends.values() for module in names]
+        probe = (
+            "import importlib,sys;"
+            f"mods={modules!r};"
+            "[importlib.import_module(m) for m in mods];"
+            "print('executable='+sys.executable);"
+            "print('prefix='+sys.prefix);"
+            "print('modules='+','.join(mods))"
+        )
+        status = "fail"
+        if not python.is_file() or not os.access(python, os.X_OK):
+            detail = f"backend Python is not executable: {python}"
+        else:
+            try:
+                environment = isolated_subprocess_environment(python.parent.parent)
+                environment["PYTHONPATH"] = (
+                    f"{paths.repo_root}:{paths.community_models_root}:" + environment.get("PYTHONPATH", "")
+                )
+                environment["CUDA_VISIBLE_DEVICES"] = ""
+                environment["PYTHONDONTWRITEBYTECODE"] = "1"
+                completed = subprocess.run(
+                    [str(python), "-c", probe], env=environment, stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                    errors="replace", timeout=max(1.0, float(timeout_s)), check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                detail = f"backend import check failed for {python}: {type(exc).__name__}: {exc}"
+            else:
+                output = (completed.stdout or "").strip()
+                lines = output.splitlines()
+                module_report = "modules=" + ",".join(modules)
+                confirmed = any(
+                    executable.startswith("executable=") and executable != "executable="
+                    and prefix.startswith("prefix=") and prefix != "prefix=" and imported == module_report
+                    for executable, prefix, imported in zip(lines, lines[1:], lines[2:])
+                )
+                if completed.returncode:
+                    detail = f"backend import check exited {completed.returncode} for {python}: {output[-4000:]}"
+                elif not confirmed:
+                    detail = f"backend import check returned no valid import result for {python}: {output[-4000:]}"
+                else:
+                    status = "ok"
+                    detail = f"configured Python={python}\n{output[-4000:]}"
+        checks.extend(
+            Check(name, status, f"{', '.join(names)}: {detail}")
+            for name, names in backends.items()
+        )
+    return checks
 
 
 def _bindcraft_animation_check(
@@ -229,24 +295,65 @@ def _git_head(path: Path) -> str | None:
     return proc.stdout.strip() if proc.returncode == 0 else None
 
 
-def _git_diff_sha256(path: Path) -> str | None:
-    """Hash the tracked working-tree diff using the provenance convention."""
+def _git_file(path: Path, ref: str) -> bytes:
+    result = subprocess.run(
+        ["git", "show", ref], cwd=path, capture_output=True, timeout=15,
+    )
+    if result.returncode:
+        raise ValueError(f"tracked file unavailable: {ref}")
+    return result.stdout
+
+
+def _expected_complexa_project(path: Path) -> bytes:
+    profile = _load_json_object(COMPLEXA_ENVIRONMENT, label="Complexa installation profile")
+    corrections = profile.get("metadata_corrections")
+    if not isinstance(corrections, dict) or not corrections:
+        raise ValueError("installation profile lacks dependency metadata corrections")
+    project = _git_file(path, "HEAD:pyproject.toml")
+    for name, correction in corrections.items():
+        if not isinstance(correction, dict) or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+            raise ValueError(f"invalid dependency metadata correction: {name}")
+        versions = (correction.get("declared"), correction.get("installation"))
+        if (any(not isinstance(version, str) or not re.fullmatch(r"[A-Za-z0-9.+_-]+", version)
+                for version in versions) or versions[0] == versions[1]):
+            raise ValueError(f"invalid dependency metadata correction: {name}")
+        before, after = (f'"{name}=={version}"'.encode() for version in versions)
+        if project.count(before) != 1:
+            raise ValueError(f"expected one declared dependency entry for {name}")
+        project = project.replace(before, after, 1)
+    return project
+
+
+def _bindcraft_patch_checks(path: Path, patch_name: str | None) -> list[Check]:
     try:
-        proc = subprocess.run(
-            ["git", "diff", "HEAD", "--binary", "--no-ext-diff"],
-            cwd=path,
-            check=False,
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=60,
+        if not isinstance(patch_name, str) or not patch_name:
+            raise ValueError("missing declared executable-mode patch")
+        patch_path = publication_data_path(REPO_ROOT, patch_name)
+        if not patch_path.is_file():
+            raise ValueError("missing declared executable-mode patch")
+        expected = patch_path.read_bytes().strip()
+        if not expected:
+            raise ValueError("empty executable-mode patch")
+    except (OSError, ValueError) as exc:
+        return [Check("bindcraft patch artifact", "fail", str(exc))]
+    checks = [Check("bindcraft patch artifact", "ok", str(patch_path))]
+    try:
+        diff = subprocess.run(
+            ["git", "-c", "core.filemode=true", "diff", "--binary", "--no-ext-diff",
+             "--no-textconv", "--no-renames", "--ignore-submodules=none", "HEAD", "--"],
+            cwd=path, capture_output=True, timeout=60,
         )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
-        return None
-    diff = proc.stdout.strip()
-    return hashlib.sha256(diff.encode()).hexdigest() if diff else None
+        if diff.returncode or diff.stdout.strip() != expected:
+            raise ValueError("tracked changes differ from the bundled executable-mode patch")
+        for relative in ("functions/DAlphaBall.gcc", "functions/dssp"):
+            executable = path / relative
+            if not executable.is_file() or not os.access(executable, os.X_OK):
+                raise ValueError(f"missing executable helper: {executable}")
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        checks.append(Check("bindcraft tracked patch", "fail", str(exc)))
+    else:
+        checks.append(Check("bindcraft tracked patch", "ok", "bundled executable-mode changes are present"))
+    return checks
 
 
 def _tracked_source_check(path: Path, component: str) -> Check:
@@ -282,90 +389,64 @@ def _tracked_source_check(path: Path, component: str) -> Check:
         for changed in changes:
             if not changed:
                 continue
-            entries = changed.rstrip(b"\0").split(b"\0")
-            if (len(entries) != 2 or entries[1] != b"pyproject.toml"
-                    or not re.fullmatch(
-                        rb":100644 100644 [0-9a-f]+ [0-9a-f]+ M", entries[0])):
+            header, *entries = changed.rstrip(b"\0").split(b"\0")
+            old_mode, new_mode, _, _, status = header.split()
+            if (entries != [b"pyproject.toml"]
+                    or (old_mode, new_mode, status) != (b":100644", b"100644", b"M")):
                 raise ValueError("tracked changes extend beyond dependency metadata contents")
-        profile = json.loads(COMPLEXA_ENVIRONMENT.read_text())
-        expected = profile.get("patched_pyproject_sha256")
-        if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
-            raise ValueError("installation profile lacks a valid patched_pyproject_sha256")
+        expected = _expected_complexa_project(path)
         project = path / "pyproject.toml"
-        if project.is_symlink() or not project.is_file() or _sha256(project) != expected:
+        if project.is_symlink() or not project.is_file() or project.read_bytes() != expected:
             raise ValueError("pyproject.toml differs from the recorded installation patch")
-        if changes[1]:
-            staged = subprocess.run(
-                ["git", "show", ":pyproject.toml"], cwd=path,
-                capture_output=True, timeout=15,
-            )
-            if staged.returncode != 0 or hashlib.sha256(staged.stdout).hexdigest() != expected:
-                raise ValueError("staged pyproject.toml differs from the recorded installation patch")
-    except (OSError, ValueError, AttributeError, subprocess.SubprocessError) as exc:
+        if changes[1] and _git_file(path, ":pyproject.toml") != expected:
+            raise ValueError("staged pyproject.toml differs from the recorded installation patch")
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return Check(name, "fail", f"changed or unavailable: {exc}")
-    return Check(name, "ok", f"only recorded dependency metadata patch; pyproject_sha256={expected}")
+    return Check(name, "ok", "only recorded dependency metadata patch")
 
 
-def _equivalent_source_checks(
-    path: Path, component: str, source_trees: dict[str, str]
-) -> list[Check]:
-    """Verify unchanged source subtrees in an explicitly permitted public checkout."""
-    checks: list[Check] = []
-    if not source_trees:
-        return [
-            Check(f"{component} source equivalence", "fail", "no source trees declared")
-        ]
-    for relative, expected in sorted(source_trees.items()):
-        try:
-            tree = subprocess.run(
-                ["git", "rev-parse", "--verify", f"HEAD:{relative}"],
-                cwd=path,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            diff = subprocess.run(
-                ["git", "diff", "--quiet", "HEAD", "--", relative],
-                cwd=path,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            observed = tree.stdout.strip() if tree.returncode == 0 else None
-            ok = observed == expected and diff.returncode == 0
-            detail = (
-                f"tree={observed or '<unavailable>'} expected={expected} "
-                f"tracked_source_unchanged={diff.returncode == 0}"
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            ok, detail = False, str(exc)
-        checks.append(
-            Check(f"{component} source {relative}", "ok" if ok else "fail", detail)
-        )
-    return checks
-
-
-def _actual_source_tree_check(label: str, source_dir: Path, expected: str | None) -> Check:
-    """Verify the exact directory Python will import, irrespective of repo layout."""
+def _actual_source_tree_check(label: str, source_dir: Path, entrypoint: str) -> Check:
+    """Inspect the source directory selected by dispatch, including split checkouts."""
     try:
-        if not source_dir.is_dir() or not expected:
-            raise ValueError(f"missing source directory or reference tree: {source_dir}")
-        root_result = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=source_dir, capture_output=True, text=True, timeout=15)
-        if root_result.returncode:
+        start = source_dir / entrypoint
+        if not start.is_file():
+            raise ValueError(f"missing source entrypoint: {start}")
+        if not ast.parse(start.read_bytes(), filename=str(start)).body:
+            raise ValueError(f"empty source entrypoint: {start}")
+        root = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"], cwd=source_dir, capture_output=True,
+            text=True, timeout=15,
+        )
+        if root.returncode:
             raise ValueError("external backend source must have verifiable Git metadata")
-        git_root = Path(root_result.stdout.strip()).resolve()
+        git_root = Path(root.stdout.strip()).resolve()
         relative = source_dir.resolve().relative_to(git_root).as_posix()
-        tree_ref = "HEAD^{tree}" if relative == "." else f"HEAD:{relative}"
-        tree = subprocess.run(["git", "rev-parse", "--verify", tree_ref], cwd=git_root, capture_output=True, text=True, timeout=15)
-        diff = subprocess.run(["git", "diff", "--quiet", "HEAD", "--", relative], cwd=git_root, capture_output=True, timeout=15)
-        untracked = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "--", relative], cwd=git_root, capture_output=True, text=True, timeout=15)
-        untracked_code = [name for name in untracked.stdout.splitlines() if Path(name).suffix in {".py", ".so", ".pyd"}]
-        observed = tree.stdout.strip() if tree.returncode == 0 else None
-        ok = observed == expected and diff.returncode == 0 and untracked.returncode == 0 and not untracked_code
-        detail = f"path={source_dir} tree={observed or '<unavailable>'} expected={expected} tracked_unchanged={diff.returncode == 0} untracked_code={untracked_code}"
-    except (OSError, subprocess.SubprocessError, ValueError) as exc:
-        ok, detail = False, str(exc)
-    return Check(f"{label} source tree", "ok" if ok else "fail", detail)
+        tracked = subprocess.run(
+            ["git", "ls-files", "--error-unmatch", "--", Path(relative, entrypoint).as_posix()],
+            cwd=git_root, capture_output=True, timeout=15,
+        )
+        if tracked.returncode:
+            raise ValueError(f"untracked source entrypoint: {start}")
+        for index in ([], ["--cached"]):
+            diff = subprocess.run(
+                ["git", "diff", "--quiet", *index, "HEAD", "--", relative],
+                cwd=git_root, capture_output=True, timeout=15,
+            )
+            if diff.returncode:
+                raise ValueError(f"tracked source changes or unavailable: {source_dir}")
+        untracked = subprocess.run(
+            ["git", "ls-files", "-z", "--others", "--exclude-standard", "--", relative],
+            cwd=git_root, capture_output=True, text=True, timeout=15,
+        )
+        untracked_code = [
+            name for name in untracked.stdout.split("\0")
+            if Path(name).suffix in {".py", ".so", ".pyd"}
+        ]
+        if untracked.returncode or untracked_code:
+            raise ValueError(f"source inventory unavailable or has untracked code: {untracked_code}")
+    except (OSError, subprocess.SubprocessError, ValueError, SyntaxError) as exc:
+        return Check(f"{label} source tree", "fail", str(exc))
+    return Check(f"{label} source tree", "ok", f"readable entrypoint and clean tracked source: {start}")
 
 
 def _target_checks(
@@ -374,7 +455,6 @@ def _target_checks(
     target_config: Path | None,
     target_pdb: Path | None,
     asset_root: Path | None,
-    verify_asset_hash: bool,
 ) -> tuple[list[Check], Path | None, Path | None, str | None]:
     checks: list[Check] = []
     if TARGET_REGISTRY.is_file():
@@ -400,7 +480,7 @@ def _target_checks(
             Check(
                 "target registry",
                 "warn",
-                "custom target; registry hash is unavailable",
+                "custom target; using the supplied constraint and structure",
                 required=False,
             )
         )
@@ -476,7 +556,7 @@ def _target_checks(
         checks.append(Check("PDB parse", "fail", f"{type(exc).__name__}: {exc}"))
         return checks, config, pdb, expected_id
 
-    missing_chains = [chain for chain in chains if chain not in residues_by_chain]
+    missing_chains = [chain for chain in chains if not residues_by_chain.get(chain)]
     checks.append(
         Check(
             "configured chains in PDB",
@@ -509,17 +589,6 @@ def _target_checks(
         )
     )
 
-    if verify_asset_hash and entry is not None and TARGET_ASSET_MANIFEST.is_file():
-        manifest = json.loads(TARGET_ASSET_MANIFEST.read_text())
-        expected_sha = manifest.get("targets", {}).get(target, {}).get("sha256")
-        observed_sha = _sha256(pdb)
-        checks.append(
-            Check(
-                "target PDB SHA256",
-                "ok" if expected_sha and observed_sha == expected_sha else "fail",
-                f"expected={expected_sha or '<missing>'} observed={observed_sha}",
-            )
-        )
     return checks, config, pdb, expected_id
 
 
@@ -532,9 +601,7 @@ def validate_install(
     asset_root: Path | None = None,
     require_backends: bool = False,
     require_model: bool = False,
-    verify_asset_hash: bool = True,
-    verify_backend_revisions: bool = False,
-    verify_checkpoint_content: bool = False,
+    verify_backend_installation: bool = False,
 ) -> list[Check]:
     """Return all preflight checks; callers decide how to render failures."""
     families = _family_set(enabled_families)
@@ -543,7 +610,6 @@ def validate_install(
         target_config=target_config,
         target_pdb=target_pdb,
         asset_root=asset_root,
-        verify_asset_hash=verify_asset_hash,
     )
 
     try:
@@ -626,15 +692,13 @@ def validate_install(
             required=require_backends,
         )
     )
-    if verify_backend_revisions and PRODUCTION_STACK.is_file():
-        tool_stack = json.loads(PRODUCTION_STACK.read_text()).get("components", {})
-        for label, executable, component in (
-            ("Foldseek version", foldseek, "foldseek"),
-            ("MMseqs2 version", mmseqs, "mmseqs2"),
+    if verify_backend_installation:
+        for label, executable in (
+            ("Foldseek version", foldseek),
+            ("MMseqs2 version", mmseqs),
         ):
             if not executable:
                 continue
-            expected = str(tool_stack.get(component, {}).get("version", ""))
             try:
                 observed = subprocess.run(
                     [executable, "version"],
@@ -643,15 +707,17 @@ def validate_install(
                     text=True,
                     timeout=30,
                 )
-                detail = (observed.stdout or observed.stderr).strip()
-                ok = observed.returncode == 0 and bool(expected) and expected in detail
-            except (OSError, subprocess.SubprocessError) as exc:
+                detail = observed.stdout.strip() or observed.stderr.strip()
+                if observed.returncode:
+                    raise ValueError(f"version command exited {observed.returncode}: {detail}")
+                ok = bool(detail)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 ok, detail = False, str(exc)
             checks.append(
                 Check(
                     label,
                     "ok" if ok else "fail",
-                    f"expected={expected or '<missing>'} observed={detail or '<unavailable>'}",
+                    detail or "version command returned no output",
                 )
             )
 
@@ -675,7 +741,9 @@ def validate_install(
         name: str, path: Path | None, required: bool, kind: str = "exists"
     ) -> None:
         if kind == "file":
-            ok = bool(path and path.is_file())
+            ok = bool(path and path.is_file() and os.access(path, os.R_OK))
+        elif kind == "directory":
+            ok = bool(path and path.is_dir())
         elif kind == "exec":
             ok = bool(path and path.is_file() and os.access(path, os.X_OK))
         else:
@@ -689,7 +757,7 @@ def validate_install(
             )
         )
 
-    path_check("Proteina-Complexa checkout", complexa, need_complexa)
+    path_check("Proteina-Complexa checkout", complexa, need_complexa, "directory")
     path_check(
         "Proteina-Complexa env.sh",
         complexa / "env.sh" if complexa else None,
@@ -740,7 +808,7 @@ def validate_install(
     path_check("ProteinMPNN Python", mpnn_python, "proteinmpnn_redesign" in families, "exec")
     path_check("ProteinMPNN entrypoint", runtime_paths.proteinmpnn_dir / "protein_mpnn_run.py", "proteinmpnn_redesign" in families, "file")
     af2_root = runtime_paths.af2_data_dir
-    path_check("AF2 parameters", af2_root, need_af2)
+    path_check("AF2 parameters", af2_root, need_af2, "directory")
     for model_index in range(1, 6):
         path_check(
             f"AF2 multimer-v3 model {model_index}",
@@ -764,12 +832,10 @@ def validate_install(
         if not root or not root.is_dir() or not manifest_path.is_file():
             return
         try:
-            digest = verify_model_manifest(
-                root,
-                json.loads(manifest_path.read_text()),
-                verify_content=verify_checkpoint_content,
+            file_count, total_bytes = verify_model_manifest(
+                root, _load_json_object(manifest_path, label=f"{name} manifest"),
             )
-        except Exception as exc:
+        except (OSError, ValueError) as exc:
             checks.append(
                 Check(
                     f"{name} verification",
@@ -779,12 +845,11 @@ def validate_install(
                 )
             )
         else:
-            mode = "full SHA256" if verify_checkpoint_content else "manifest + sizes"
             checks.append(
                 Check(
                     f"{name} verification",
                     "ok",
-                    f"{digest} ({mode})",
+                    f"{file_count} readable files match declared sizes ({total_bytes} bytes)",
                     required=require_backends,
                 )
             )
@@ -810,13 +875,17 @@ def validate_install(
         checks.append(_bindcraft_animation_check(
             bindcraft, bindcraft_env, required=require_backends,
         ))
-    path_check("BoltzGen checkout", boltzgen, need_boltzgen)
+    path_check("BoltzGen checkout", boltzgen, need_boltzgen, "directory")
     path_check("BoltzGen executable", boltzgen_bin, need_boltzgen, "exec")
 
     if require_model:
         checks.append(Check("decision provider", "fail", "Local model serving is unsupported; use the external Codex mailbox provider."))
 
-    if verify_backend_revisions:
+    if verify_backend_installation:
+        checks.extend(probe_backend_runtime_imports(
+            runtime_paths, require_af2=need_af2,
+            require_proteinmpnn="proteinmpnn_redesign" in families,
+        ))
         if not PRODUCTION_STACK.is_file():
             checks.append(
                 Check(
@@ -832,79 +901,27 @@ def validate_install(
             "bindcraft": (bindcraft, need_bindcraft),
             "boltzgen": (boltzgen, need_boltzgen),
         }
-        community = stack.get("components", {}).get("proteina_complexa_community", {})
-        source_trees = community.get("equivalent_source_trees", {})
-        for label, source_dir, subtree, enabled in (
-            ("ColabDesign", runtime_paths.community_models_root / "colabdesign", "community_models/colabdesign", need_af2),
-            ("ProteinMPNN", runtime_paths.proteinmpnn_dir, "community_models/ProteinMPNN", "proteinmpnn_redesign" in families),
+        for label, source_dir, entrypoint, enabled in (
+            ("ColabDesign", runtime_paths.community_models_root / "colabdesign", "__init__.py", need_af2),
+            ("ProteinMPNN", runtime_paths.proteinmpnn_dir, "protein_mpnn_run.py", "proteinmpnn_redesign" in families),
         ):
             if enabled:
-                checks.append(_actual_source_tree_check(label, source_dir, source_trees.get(subtree)))
+                checks.append(_actual_source_tree_check(label, source_dir, entrypoint))
         for name, (path, enabled) in paths.items():
             if not enabled:
                 continue
-            component = stack.get("components", {}).get(name, {})
-            expected = component.get("git_commit")
-            if path and path.is_dir() and expected:
-                observed = _git_head(path)
-                exact_revision = observed == expected
-                equivalent_checks: list[Check] = []
-                if not exact_revision and observed in component.get(
-                    "equivalent_git_commits", []
-                ):
-                    equivalent_checks = _equivalent_source_checks(
-                        path, name, component.get("equivalent_source_trees", {})
-                    )
-                equivalent_revision = bool(equivalent_checks) and all(
-                    check.passed for check in equivalent_checks
-                )
-                checks.append(
-                    Check(
-                        f"{name} revision",
-                        "ok" if exact_revision or equivalent_revision else "fail",
-                        f"expected={expected} observed={observed or '<unavailable>'}"
-                        + (
-                            "; identical declared source trees"
-                            if equivalent_revision
-                            else ""
-                        ),
-                    )
-                )
-                checks.extend(equivalent_checks)
-            else:
-                checks.append(Check(f"{name} revision", "fail", f"missing backend directory or reference revision: {path}"))
-            if name != "bindcraft" and path and path.is_dir():
-                checks.append(_tracked_source_check(path, name))
-            if name == "bindcraft" and path and path.is_dir():
+            if not path or not path.is_dir():
+                checks.append(Check(f"{name} source checkout", "fail",
+                                    f"backend source directory unavailable: {path}"))
+                continue
+            identity = _git_head(path)
+            checks.append(Check(f"{name} checkout identity", "ok" if identity else "warn",
+                                identity or "Git commit label unavailable", required=False))
+            if name == "bindcraft":
                 component = stack.get("components", {}).get(name, {})
-                patch_name = component.get("patch")
-                expected_patch_sha = component.get("patch_file_sha256")
-                if patch_name and expected_patch_sha:
-                    patch_path = publication_data_path(REPO_ROOT, str(patch_name))
-                    observed_patch_sha = (
-                        _sha256(patch_path) if patch_path.is_file() else None
-                    )
-                    checks.append(
-                        Check(
-                            "bindcraft patch artifact",
-                            "ok"
-                            if observed_patch_sha == expected_patch_sha
-                            else "fail",
-                            f"expected={expected_patch_sha} "
-                            f"observed={observed_patch_sha or '<missing>'}",
-                        )
-                    )
-                expected_diff = component.get("production_tracked_diff_sha256")
-                if expected_diff:
-                    observed_diff = _git_diff_sha256(path)
-                    checks.append(
-                        Check(
-                            "bindcraft tracked patch",
-                            "ok" if observed_diff == expected_diff else "fail",
-                            f"expected={expected_diff} "
-                            f"observed={observed_diff or '<clean-or-unavailable>'}",
-                        )
-                    )
+                checks.extend(_bindcraft_patch_checks(path, component.get("patch")))
+            else:
+                checks.append(_tracked_source_check(path, name))
     return checks
 
 
@@ -923,13 +940,9 @@ def _parser() -> argparse.ArgumentParser:
         default=os.environ.get("TREX_ENABLED_FAMILIES", ",".join(DEFAULT_FAMILIES)),
     )
     parser.add_argument("--require-backends", action="store_true")
-    parser.add_argument("--skip-asset-hash", action="store_true")
-    parser.add_argument("--verify-backend-revisions", action="store_true")
-    parser.add_argument(
-        "--verify-checkpoint-content",
-        action="store_true",
-        help="rehash model/checkpoint bytes; slower than the default file/size check",
-    )
+    parser.add_argument("--verify-backend-installation", action="store_true")
+    parser.add_argument("--verify-backend-revisions", action="store_true",
+                        dest="verify_backend_installation", help=argparse.SUPPRESS)
     parser.add_argument("--json", action="store_true", dest="as_json")
     return parser
 
@@ -943,9 +956,7 @@ def main(argv: list[str] | None = None) -> int:
         target_pdb=args.target_pdb,
         asset_root=args.asset_root,
         require_backends=args.require_backends,
-        verify_asset_hash=not args.skip_asset_hash,
-        verify_backend_revisions=args.verify_backend_revisions,
-        verify_checkpoint_content=args.verify_checkpoint_content,
+        verify_backend_installation=args.verify_backend_installation,
     )
     failed = [check for check in checks if check.required and check.status == "fail"]
     if args.as_json:

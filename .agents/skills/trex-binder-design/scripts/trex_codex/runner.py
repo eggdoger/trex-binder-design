@@ -9,7 +9,6 @@ from __future__ import annotations
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
-import hashlib
 import fcntl
 from importlib import metadata
 import json
@@ -17,64 +16,36 @@ import math
 import os
 from pathlib import Path
 import platform
+import re
 import tempfile
 import sys
 from typing import Any, Sequence
 import uuid
 
-from .mailbox import (DEFAULT_DECISION_TIMEOUT_SECONDS, MAX_DECISION_TIMEOUT_SECONDS, DecisionAborted, Mailbox,
-                      validate_decision_timeout)
+from .bundle import LEGACY_BUNDLE_SCHEMA, inspect_bundle_files
+from .mailbox import (
+    DEFAULT_DECISION_TIMEOUT_SECONDS, MAX_DECISION_TIMEOUT_SECONDS, MAX_REQUEST_BYTES,
+    MAX_RESPONSE_BYTES, PROTOCOL_VERSION, Mailbox, _BINDINGS, _read_json, validate_decision_timeout,
+)
 
 BUNDLE_ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = BUNDLE_ROOT / "assets" / "runtime-manifest.json"
+RESUME_CONTRACT = "binder.codex-campaign-resume.v1"
+PROVENANCE_SCHEMA = "binder.codex-provenance.v2"
+LEGACY_PROVENANCE_SCHEMA = "binder.codex-provenance.v1"
+_INITIALIZATION_DIRECTORY = ".codex-initializing"
 _MODEL_ENV = ("TREX_MODEL_DIGEST", "TREX_QWEN_MODEL_PATH", "TREX_MODEL_MANIFEST",
               "TREX_CROSS_CAMPAIGN_MEMORY", "TREX_REPO_ROOT")
 
 
 def _bundle_info() -> dict[str, Any]:
-    """Verify the embedded execution bundle, independently of any checkout."""
+    """Check the execution bundle and the source of the loaded runtime."""
     import binder_runtime
     expected_package = BUNDLE_ROOT / "scripts" / "binder_runtime"
-    if Path(binder_runtime.__file__).resolve().parent != expected_package.resolve():
+    origin = binder_runtime.__file__
+    if origin is None or Path(origin).resolve().parent != expected_package.resolve():
         raise ValueError("another binder_runtime package was imported; use this skill's entrypoint")
-    if (not MANIFEST.is_file() or MANIFEST.is_symlink()
-            or MANIFEST.parent.is_symlink() or MANIFEST.stat().st_size > 4 * 1024 * 1024):
-        raise ValueError("missing or invalid bundled runtime manifest")
-    payload = json.loads(MANIFEST.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict) or payload.get("schema_version") != "binder.runtime-bundle.v1":
-        raise ValueError("unsupported bundled runtime manifest")
-    files = payload.get("files")
-    if not isinstance(files, dict) or not files:
-        raise ValueError("runtime manifest has no file hashes")
-    required = {"scripts/binder_runtime/controller.py", "scripts/binder_runtime/live_tick.py",
-                "scripts/binder_runtime/decisions.py", "scripts/trex_codex/runner.py",
-                "scripts/trex_codex/mailbox.py"}
-    if not required.issubset(files):
-        raise ValueError("runtime manifest omits required execution files")
-    for name, digest in files.items():
-        if not isinstance(name, str):
-            raise ValueError("invalid runtime manifest file entry")
-        relative = Path(name)
-        if (relative.is_absolute() or ".." in relative.parts or not relative.parts
-                or not isinstance(digest, str) or len(digest) != 64
-                or any(char not in "0123456789abcdef" for char in digest)):
-            raise ValueError("invalid runtime manifest file entry")
-        path = BUNDLE_ROOT / relative
-        if (any((BUNDLE_ROOT / Path(*relative.parts[:index])).is_symlink()
-                for index in range(1, len(relative.parts) + 1))
-                or not path.resolve().is_relative_to(BUNDLE_ROOT.resolve())
-                or not path.is_file() or _hash(path) != digest):
-            raise ValueError(f"bundled runtime integrity mismatch: {name}")
-    script_paths = list((BUNDLE_ROOT / "scripts").rglob("*"))
-    if any(path.is_symlink() for path in script_paths):
-        raise ValueError("embedded runtime must not contain symlink files or directories")
-    actual = {str(path.relative_to(BUNDLE_ROOT)) for path in script_paths
-              if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"}
-    if not actual.issubset(files):
-        raise ValueError("runtime manifest omits embedded modules or resources")
-    return {"root": str(BUNDLE_ROOT), "manifest_sha256": _hash(MANIFEST),
-            "upstream_commit": payload.get("upstream_commit"), "file_count": len(files),
-            "schema_version": payload["schema_version"]}
+    return {**inspect_bundle_files(BUNDLE_ROOT, MANIFEST), "resume_contract": RESUME_CONTRACT}
 
 
 def _workers(value: Sequence[str] | str) -> list[str]:
@@ -185,56 +156,117 @@ def _campaign(config: str | Path, model=None):
     return replace(campaign, config=effective), BUNDLE_ROOT
 
 
-def _archive_resume_error(archive: Path, campaign=None) -> str | None:
+def _initialization_temporary_files(directory: Path, artifacts: set[str]) -> list[Path]:
+    """Recognize only files that first-launch writers can leave unpublished."""
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError("invalid first-launch staging directory")
+    allowed_prefixes = (".mailbox-", *(f".{name}." for name in sorted(artifacts)))
+    files = list(directory.iterdir())
+    for path in files:
+        temporary = path.name.startswith(allowed_prefixes) and path.name.endswith(".tmp")
+        unpublished = re.fullmatch(r"codex_provenance_[0-9a-f]{32}\.json", path.name)
+        if path.is_symlink() or not path.is_file() or not (temporary or unpublished):
+            raise ValueError(f"unexpected file in first-launch staging directory: {path.name}")
+    return files
+
+
+def _can_resume_initialization(archive: Path, campaign, entries: set[str]) -> bool:
+    from binder_runtime.campaign.artifacts import (
+        campaign_artifact_paths, compare_initializing_campaign_inputs,
+    )
+
+    lock = archive / ".campaign_run.lock"
+    if lock.is_symlink() or not lock.is_file() or ".controller.lock" in entries:
+        return False
+    artifacts = set(campaign_artifact_paths(archive).references().values())
+    staging = archive / _INITIALIZATION_DIRECTORY
+    mailbox = archive / "codex_mailbox"
+    allowed = artifacts | {lock.name, mailbox.name}
+    if staging.name in entries:
+        if entries - (allowed | {staging.name}):
+            return False
+        _initialization_temporary_files(staging, artifacts)
+    elif not artifacts.issubset(entries) or entries - allowed:
+        return False
+    # An older launcher may have made the default mailbox before its
+    # first provenance. Any request or other data rules out initialization.
+    if mailbox.name in entries and (
+        mailbox.is_symlink() or not mailbox.is_dir() or any(
+            path.name != ".codex-run.lock" or path.is_symlink() or not path.is_file()
+            for path in mailbox.iterdir()
+        )
+    ):
+        return False
+    compare_initializing_campaign_inputs(campaign)
+    return True
+
+
+def _archive_initialization_needed(archive: Path, campaign) -> bool:
+    """Validate archive ownership and inputs before initializing or resuming."""
+    from binder_runtime.campaign.artifacts import compare_campaign_inputs
+
     if not archive.exists():
-        return None
+        return True
     if not archive.is_dir():
-        return "archive path exists and is not a directory"
-    entries = [path for path in archive.iterdir()
-               if path.name not in {".campaign_run.lock", ".controller.lock"}]
-    if not entries:
-        return None
-    expected_target = ({"target_pdb_sha256": _hash(campaign.target.pdb_path),
-                        "target_constraint_sha256": _hash(campaign.target.config_path)}
-                       if campaign is not None else None)
-    expected_bundle = _hash(MANIFEST) if campaign is not None and MANIFEST.is_file() else None
-    valid_provenance = False
-    for path in archive.glob("codex_provenance_*.json"):
+        raise ValueError("archive path exists and is not a directory")
+    entries = {path.name for path in archive.iterdir()}
+    if not entries - {".campaign_run.lock"}:
+        lock = archive / ".campaign_run.lock"
+        if lock.is_symlink() or (lock.exists() and not lock.is_file()):
+            raise ValueError("invalid campaign launcher lock")
+        return True
+    modern = []
+    legacy = []
+    for path in sorted(archive.glob("codex_provenance_*.json")):
         try:
-            if path.is_symlink() or path.stat().st_size > 1024 * 1024:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024 * 1024:
                 continue
             record = json.loads(path.read_text(encoding="utf-8"))
             if (isinstance(record, dict)
-                    and record.get("schema_version") == "binder.codex-provenance.v1"
                     and record.get("provider") == "external Codex conversation"
                     and isinstance(record.get("session_id"), str) and record["session_id"]
+                    and path.name == f"codex_provenance_{record['session_id']}.json"
                     and isinstance(record.get("model_label"), str)
                     and record["model_label"].startswith("codex-external:")
-                    and "model_content_sha256" in record and record["model_content_sha256"] is None
                     and isinstance(record.get("runtime_bundle"), dict)
-                    and isinstance(record["runtime_bundle"].get("manifest_sha256"), str)
-                    and len(record["runtime_bundle"]["manifest_sha256"]) == 64
-                    and isinstance(record.get("inputs"), dict)
-                    and all(isinstance(record["inputs"].get(key), str)
-                            and len(record["inputs"][key]) == 64
-                            for key in ("campaign_sha256", "target_pdb_sha256", "target_constraint_sha256"))):
-                if campaign is not None and record["inputs"]["campaign_sha256"] != campaign.source_sha256:
-                    return ("archive provenance identifies a different campaign configuration; "
-                            "use a fresh archive or an explicitly reviewed migration before resuming")
-                if expected_target is not None and any(record["inputs"][key] != digest
-                                                       for key, digest in expected_target.items()):
-                    return ("archive provenance identifies a different target structure or constraint; "
-                            "use a fresh archive to avoid resuming pending work for another target")
-                if expected_bundle is not None and record["runtime_bundle"]["manifest_sha256"] != expected_bundle:
-                    return ("archive uses a different embedded runtime bundle; use a fresh archive "
-                            "or an explicitly reviewed migration before resuming pending work")
-                valid_provenance = True
+                    and isinstance(record.get("inputs"), dict)):
+                schema = record.get("schema_version")
+                if schema == PROVENANCE_SCHEMA:
+                    if record["runtime_bundle"].get("resume_contract") != RESUME_CONTRACT:
+                        raise RuntimeError(
+                            "archive uses an incompatible execution contract; an explicitly reviewed migration is needed"
+                        )
+                    modern.append(record["inputs"])
+                elif schema == LEGACY_PROVENANCE_SCHEMA and (
+                    record["runtime_bundle"].get("schema_version") == LEGACY_BUNDLE_SCHEMA
+                ):
+                    legacy.append(record["inputs"])
         except (OSError, ValueError, RecursionError):
             continue
-    if valid_provenance:
-        return None
-    return ("nonempty archive has no valid external-Codex standalone provenance; use a fresh archive "
-            "or an explicitly reviewed migration. Automatic migration of pending work from another runtime is unsupported")
+    records = modern or legacy
+    if not records:
+        if _can_resume_initialization(archive, campaign, entries):
+            return True
+        raise ValueError(
+            "nonempty archive has no valid external-Codex standalone provenance; use a fresh archive "
+            "or an explicitly reviewed migration. Automatic migration of pending work from another runtime is unsupported"
+        )
+    try:
+        for inputs in records:
+            compare_campaign_inputs(campaign, inputs, legacy=not modern)
+    except (OSError, KeyError, TypeError, ValueError, RecursionError) as exc:
+        raise ValueError(
+            f"cannot confirm archive input compatibility: {exc}; use the original inputs or an explicitly reviewed migration"
+        ) from exc
+    return False
+
+
+def _archive_resume_error(archive: Path, campaign) -> str | None:
+    try:
+        _archive_initialization_needed(archive, campaign)
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError, RecursionError) as exc:
+        return str(exc)
+    return None
 
 
 def _check(campaign, *, strict: bool) -> dict[str, Any]:
@@ -242,19 +274,19 @@ def _check(campaign, *, strict: bool) -> dict[str, Any]:
     from binder_runtime.validation import Check
     with _environment(campaign.environment()):
         original = preflight_campaign(campaign, require_backends=strict, require_model=False,
-                                      verify_backend_revisions=strict)
+                                      verify_backend_installation=strict)
     checks = [item for item in original.checks if item.name != "LLM endpoint"]
     checks.append(Check("external Codex decisions", "ok", "file mailbox; no network model client"))
     checks.append(Check("fresh Codex decisions each tick", "fail" if campaign.config.policy.evidence_skip else "ok",
                         "policy.evidence_skip must be false" if campaign.config.policy.evidence_skip else "evidence_skip=false"))
     resume_error = _archive_resume_error(campaign.config.run.archive_root, campaign)
     checks.append(Check("external-Codex archive compatibility", "fail" if resume_error else "ok",
-                        resume_error or "fresh archive or prior valid embedded-runtime provenance"))
+                        resume_error or "fresh archive, retryable first launch, or compatible embedded-runtime provenance"))
     try:
         bundle = _bundle_info()
-        checks.append(Check("embedded runtime integrity", "ok", bundle["manifest_sha256"]))
+        checks.append(Check("embedded runtime files", "ok", f"{bundle['file_count']} declared files; release={bundle['skill_version']}"))
     except (OSError, ValueError, RecursionError) as exc:
-        checks.append(Check("embedded runtime integrity", "fail", str(exc)))
+        checks.append(Check("embedded runtime files", "fail", str(exc)))
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     if visible is not None:
         allowed = {value.strip() for value in visible.split(",") if value.strip()}
@@ -275,14 +307,6 @@ def _check(campaign, *, strict: bool) -> dict[str, Any]:
 def check_campaign(config: str | Path, *, strict=False, model=None) -> dict[str, Any]:
     campaign, _ = _campaign(config, model=model)
     return _check(campaign, strict=strict)
-
-
-def _hash(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -401,9 +425,15 @@ def run_campaign(config: str | Path, *, mailbox_root=None,
     if not checked["preflight"]["ok"]:
         raise ValueError("campaign preflight failed: " + json.dumps(checked["preflight"]))
     import binder_runtime.controller as controller
-    from binder_runtime.campaign.artifacts import write_campaign_artifacts
+    from binder_runtime.campaign.artifacts import campaign_artifact_paths, write_campaign_artifacts
     from binder_runtime.campaign.run_lock import campaign_run_lock
     from binder_runtime.campaign.runtime import ControllerLoopConfig
+    from binder_runtime.validation import AF2_RUNTIME_IMPORT_CHECK, PROTEINMPNN_RUNTIME_IMPORT_CHECK
+    runtime_import_checks = {
+        item["name"]: item["detail"] for item in checked["preflight"].get("checks", ())
+        if item["name"] in {AF2_RUNTIME_IMPORT_CHECK, PROTEINMPNN_RUNTIME_IMPORT_CHECK}
+        and item["status"] == "ok"
+    }
     loop = ControllerLoopConfig(maximum_iterations=maximum_iterations)
     archive = campaign.config.run.archive_root
     session_id = uuid.uuid4().hex
@@ -412,26 +442,34 @@ def run_campaign(config: str | Path, *, mailbox_root=None,
         # file left by SIGKILL cannot identify the next launch as its old session.
         with (archive / ".campaign_run.lock").open("a", encoding="utf-8") as lease:
             lease.write(f"session_id={session_id}\n")
-        (archive / "codex_active_session.json").unlink(missing_ok=True)
         # Recheck under the archive lease before creating mailbox or artifacts.
         bundle = _bundle_info()
-        resume_error = _archive_resume_error(archive, campaign)
-        if resume_error:
-            raise ValueError(resume_error)
-        leased_mailbox = resources.enter_context(_mailbox_lease(mailbox_root or archive / "codex_mailbox"))
-        mailbox = Mailbox(leased_mailbox,
-                          timeout_seconds=timeout_seconds, session_id=session_id,
-                          stop_path=archive / f"codex_stop_{session_id}.json",
-                          drain_path=archive / f"codex_drain_{session_id}.json",
-                          mode_path=archive / "codex_execution_mode.json",
-                          initial_evaluation_only=evaluation_only)
-        evaluation_only_at_start = mailbox.evaluation_only_requested()
-        artifacts = write_campaign_artifacts(campaign)
+        initializing = _archive_initialization_needed(archive, campaign)
+        (archive / "codex_active_session.json").unlink(missing_ok=True)
+        requested_mailbox = Path(mailbox_root or archive / "codex_mailbox").expanduser().resolve()
+
+        def open_mailbox() -> Mailbox:
+            leased = resources.enter_context(_mailbox_lease(requested_mailbox))
+            return Mailbox(leased, timeout_seconds=timeout_seconds, session_id=session_id,
+                           stop_path=archive / f"codex_stop_{session_id}.json",
+                           drain_path=archive / f"codex_drain_{session_id}.json",
+                           mode_path=archive / "codex_execution_mode.json",
+                           initial_evaluation_only=evaluation_only)
+
+        temporary_dir = None
+        if initializing:
+            temporary_dir = archive / _INITIALIZATION_DIRECTORY
+            temporary_dir.mkdir(mode=0o700, exist_ok=True)
+            evaluation_only_at_start = bool(evaluation_only)
+        else:
+            mailbox = open_mailbox()
+            evaluation_only_at_start = mailbox.evaluation_only_requested()
+        artifacts = write_campaign_artifacts(campaign, session_id=session_id, temporary_dir=temporary_dir)
         provenance = {
-            "schema_version": "binder.codex-provenance.v1", "session_id": session_id,
+            "schema_version": PROVENANCE_SCHEMA, "session_id": session_id,
             "started_at": datetime.now(timezone.utc).isoformat(),
             "provider": "external Codex conversation", "model_label": campaign.config.llm.model,
-            "model_content_sha256": None, "token_usage": None,
+            "token_usage": None,
             "publication_model_parity": False,
             "runtime_bundle": bundle,
             "runtime_environment": _runtime_environment(),
@@ -440,24 +478,35 @@ def run_campaign(config: str | Path, *, mailbox_root=None,
                 "resolved_paths": campaign.runtime_paths().as_dict(),
                 "gpu_execution_tested": False,
             },
-            "transport": {"runner_sha256": _hash(Path(__file__)),
-                          "mailbox_sha256": _hash(Path(__file__).with_name("mailbox.py"))},
-            "inputs": {"campaign_sha256": campaign.source_sha256,
-                       "input_path": str(artifacts.input_path),
-                       "target_pdb_sha256": _hash(campaign.target.pdb_path),
-                       "target_constraint_sha256": _hash(campaign.target.config_path),
-                       "resolved_sha256": _hash(artifacts.resolved_path),
-                       "resolved_path": str(artifacts.resolved_path)},
+            "transport": {"runner_path": str(Path(__file__)),
+                          "mailbox_path": str(Path(__file__).with_name("mailbox.py"))},
+            "inputs": artifacts.references(),
             "worker_gpus": list(campaign.config.run.worker_gpus),
             "requested_execution_mode": "evaluation_only" if evaluation_only_at_start else "adaptive",
             "max_wall_hours": campaign.config.run.max_wall_hours,
-            "mailbox_root": str(mailbox.root), "decision_timeout_seconds": timeout_seconds,
+            "mailbox_root": str(requested_mailbox.relative_to(archive)
+                                if requested_mailbox.is_relative_to(archive) else requested_mailbox),
+            "decision_timeout_seconds": timeout_seconds,
             "decision_wait_supervision": "same-thread worker supervision; no new dispatch; immutable prompt snapshot",
             "limitations": ["external Codex must service decisions before their deadline",
                             "wall limit stops new rounds; existing workers drain",
                             "scheduler must enforce hard allocation deadline"],
         }
-        _write_json(archive / f"codex_provenance_{session_id}.json", provenance)
+        record_path = archive / f"codex_provenance_{session_id}.json"
+        if temporary_dir is None:
+            _write_json(record_path, provenance)
+        else:
+            # The first provenance is the point after which mailbox and
+            # controller state may be created. Keep incomplete files private.
+            staged_record = temporary_dir / record_path.name
+            _write_json(staged_record, provenance)
+            os.link(staged_record, record_path)
+            for path in _initialization_temporary_files(
+                temporary_dir, set(campaign_artifact_paths(archive).references().values()),
+            ):
+                path.unlink()
+            temporary_dir.rmdir()
+            mailbox = open_mailbox()
         print(json.dumps({"session_id": session_id, "mailbox": str(mailbox.root),
                           "model": campaign.config.llm.model}), flush=True)
         exit_code = None
@@ -468,7 +517,7 @@ def run_campaign(config: str | Path, *, mailbox_root=None,
         try:
             exit_code = int(controller.main(campaign.controller_argv(),
                 runtime_paths=campaign.runtime_paths(), loop_config=loop,
-                decision_provider=mailbox) or 0)
+                decision_provider=mailbox, backend_runtime_preflight=runtime_import_checks) or 0)
             return exit_code
         except BaseException as exc:
             controller_error = f"{type(exc).__name__}: {exc}"
@@ -481,26 +530,33 @@ def run_campaign(config: str | Path, *, mailbox_root=None,
             for request_file in sorted(mailbox.root.glob("*.request.json")):
                 record = {"file": request_file.name}
                 try:
-                    if request_file.is_symlink() or request_file.stat().st_size > 4 * 1024 * 1024:
-                        raise ValueError("request file is a symlink or exceeds audit size limit")
-                    record["request_sha256"] = _hash(request_file)
-                    request = json.loads(request_file.read_text(encoding="utf-8"))
-                    if not isinstance(request, dict):
-                        raise ValueError("request is not an object")
+                    if not request_file.is_file():
+                        raise ValueError("request is not a regular file")
+                    request = _read_json(request_file, MAX_REQUEST_BYTES)
                     if request.get("session_id") != session_id:
                         continue
-                    record["request_id"] = request.get("request_id")
-                    response_file = request_file.with_name(request_file.name.replace(".request.json", ".response.json"))
-                    if response_file.is_symlink() or (response_file.exists() and response_file.stat().st_size > 1024 * 1024):
-                        raise ValueError("response file is a symlink or exceeds audit size limit")
-                    record["response_sha256"] = _hash(response_file) if response_file.is_file() else None
+                    request_id = request_file.name.removesuffix(".request.json")
+                    if (request.get("request_id") != request_id
+                            or request.get("role") not in ("planner", "supervisor")
+                            or request.get("version") != PROTOCOL_VERSION):
+                        raise ValueError("request is missing a valid ID, role, or protocol version")
+                    record.update(request_id=request_id, response_file=None)
+                    response_file = request_file.with_name(f"{request_id}.response.json")
+                    if response_file.is_symlink() or response_file.exists():
+                        if not response_file.is_file():
+                            raise ValueError("response is not a regular file")
+                        response = _read_json(response_file, MAX_RESPONSE_BYTES)
+                        if (any(response.get(key) != request.get(key) for key in _BINDINGS)
+                                or not isinstance(response.get("payload"), dict)):
+                            raise ValueError("response does not match the request")
+                        record["response_file"] = response_file.name
                 except (OSError, ValueError, RecursionError) as exc:
                     # Transport corruption must not mask the controller's
                     # fail-closed exit or prevent an outcome audit being saved.
                     record.update(audit_error=f"{type(exc).__name__}: {exc}", session_verified=False)
                 records.append(record)
             _write_outcome(archive / f"codex_outcome_{session_id}.json", {
-                "schema_version": "binder.codex-outcome.v1", "session_id": session_id,
+                "schema_version": "binder.codex-outcome.v2", "session_id": session_id,
                 "ended_at": datetime.now(timezone.utc).isoformat(),
                 "exit_code": exit_code, "controller_error": controller_error,
                 "stop_requested": mailbox.stop_path.is_file(),

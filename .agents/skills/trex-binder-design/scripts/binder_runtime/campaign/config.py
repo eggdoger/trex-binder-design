@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
 import os
 from dataclasses import replace
@@ -420,6 +419,8 @@ def load_campaign(path: Path | str) -> ResolvedCampaign:
     """Load, validate, and resolve a campaign file to concrete execution input."""
 
     source = Path(path).expanduser().resolve()
+    if not source.is_file():
+        raise ConfigError(f"campaign config is not a regular file: {source}")
     try:
         source_content = source.read_bytes()
     except OSError as exc:
@@ -442,7 +443,6 @@ def load_campaign(path: Path | str) -> ResolvedCampaign:
         target=target,
         source_path=source,
         source_content=source_content,
-        source_sha256=hashlib.sha256(source_content).hexdigest(),
         effective_families=effective,
         resolution_notes=environment_notes + notes,
     )

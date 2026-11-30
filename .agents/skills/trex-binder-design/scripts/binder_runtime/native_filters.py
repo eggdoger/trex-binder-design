@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import ast
 import csv
-import hashlib
 import io
 import json
 import math
@@ -19,16 +18,16 @@ from pathlib import Path
 from typing import Any, Mapping
 
 
-ASSESSMENT_SCHEMA = "binder.bindcraft-native-filter-assessment.v1"
-SNAPSHOT_SCHEMA = "binder.bindcraft-filter-snapshot.v1"
+ASSESSMENT_SCHEMA = "binder.bindcraft-native-filter-assessment.v2"
+ASSESSMENT_SCHEMAS = ("binder.bindcraft-native-filter-assessment.v1", ASSESSMENT_SCHEMA)
+SNAPSHOT_SCHEMA = "binder.bindcraft-filter-snapshot.v2"
+SNAPSHOT_SCHEMAS = ("binder.bindcraft-filter-snapshot.v1", SNAPSHOT_SCHEMA)
 _INTERFACE_AAS = {"Average_InterfaceAAs", *(f"{n}_InterfaceAAs" for n in range(1, 6))}
 
 
-def _sha(raw: bytes) -> str:
-    return hashlib.sha256(raw).hexdigest()
-
-
 def _read_stable(path: Path) -> bytes:
+    if not path.is_file():
+        raise ValueError(f"expected a regular file: {path}")
     before = path.stat()
     raw = path.read_bytes()
     after = path.stat()
@@ -91,7 +90,8 @@ def snapshot_bindcraft_filters(source_path: Path, output_dir: Path) -> Path:
     """
     source_path, output_dir = Path(source_path), Path(output_dir)
     raw = _read_stable(source_path)
-    _rules(_json(raw))
+    configuration = _json(raw)
+    _rules(configuration)
     directory = output_dir / "native_filters"
     directory.mkdir(parents=True, exist_ok=True)
     if directory.is_symlink():
@@ -102,15 +102,26 @@ def snapshot_bindcraft_filters(source_path: Path, output_dir: Path) -> Path:
         raise ValueError("filter basename conflicts with snapshot provenance")
     metadata = {
         "schema_version": SNAPSHOT_SCHEMA,
-        "source": {"path": str(source_path.resolve()), "sha256": _sha(raw)},
-        "snapshot": {"filename": snapshot.name, "sha256": _sha(raw)},
+        "source": {"path": str(source_path.resolve())},
+        "snapshot": {"filename": snapshot.name},
+        "configuration": configuration,
     }
     if snapshot.exists() or provenance.exists():
         if snapshot.is_symlink() or provenance.is_symlink():
             raise ValueError("native filter evidence must not be a symlink")
         if not snapshot.is_file() or not provenance.is_file():
             raise ValueError("incomplete native filter snapshot")
-        if _read_stable(snapshot) != raw or _json(_read_stable(provenance)) != metadata:
+        saved = _json(_read_stable(provenance))
+        try:
+            matches = (
+                saved["schema_version"] in SNAPSHOT_SCHEMAS
+                and saved["source"]["path"] == metadata["source"]["path"]
+                and saved["snapshot"]["filename"] == snapshot.name
+                and (saved["schema_version"] != SNAPSHOT_SCHEMA or saved.get("configuration") == configuration)
+            )
+        except (KeyError, TypeError):
+            matches = False
+        if not matches or _read_stable(snapshot) != raw:
             raise ValueError("refusing to replace existing native filter evidence")
         return snapshot
     with snapshot.open("xb") as handle:
@@ -161,7 +172,7 @@ def assess_bindcraft_native_filters(
         provenance = directory / "provenance.json"
         metadata_raw = _read_stable(provenance)
         metadata = _json(metadata_raw)
-        if not isinstance(metadata, dict) or metadata.get("schema_version") != SNAPSHOT_SCHEMA:
+        if not isinstance(metadata, dict) or metadata.get("schema_version") not in SNAPSHOT_SCHEMAS:
             raise ValueError("unknown native filter snapshot schema")
         filename = metadata["snapshot"]["filename"]
         if not isinstance(filename, str) or not filename or Path(filename).name != filename or "\\" in filename:
@@ -169,24 +180,27 @@ def assess_bindcraft_native_filters(
         snapshot = directory / filename
         if directory.is_symlink() or snapshot.is_symlink() or provenance.is_symlink():
             raise ValueError("native filter evidence must not be a symlink")
-        raw = _read_stable(snapshot)
-        source["filters"] = {"path": str(snapshot.resolve()), "sha256": _sha(raw)}
-        source["snapshot_provenance"] = {"path": str(provenance.resolve()), "sha256": _sha(metadata_raw)}
-        source["original_filters"] = metadata["source"]
-        if _sha(raw) != metadata["snapshot"]["sha256"] or _sha(raw) != metadata["source"]["sha256"]:
-            raise ValueError("native filter snapshot hash mismatch")
-        rules = _rules(_json(raw))
+        configuration = _json(_read_stable(snapshot))
+        source["filters"] = {"path": str(snapshot.resolve())}
+        source["snapshot_provenance"] = {"path": str(provenance.resolve())}
+        original = metadata["source"]["path"]
+        if not isinstance(original, str) or not original:
+            raise ValueError("invalid original filter path")
+        source["original_filters"] = {"path": original}
+        if metadata.get("schema_version") == SNAPSHOT_SCHEMA and configuration != metadata.get("configuration"):
+            raise ValueError("native filter snapshot differs from the recorded configuration")
+        rules = _rules(configuration)
         if row is None or csv_path is None:
             raise ValueError("no per-design CSV row available")
         csv_path = Path(csv_path)
         csv_raw = _read_stable(csv_path)
-        source["csv"] = {"path": str(csv_path.resolve()), "sha256": _sha(csv_raw)}
-        matches = [r for r in csv.DictReader(io.StringIO(csv_raw.decode("utf-8-sig")))
-                   if (r.get("Design") or "").strip() == design_name]
-        if len(matches) != 1 or matches[0] != dict(row):
+        source["csv"] = {"path": str(csv_path.resolve())}
+        matches = [(index, measurement) for index, measurement in
+                   enumerate(csv.DictReader(io.StringIO(csv_raw.decode("utf-8-sig"))), start=1)
+                   if (measurement.get("Design") or "").strip() == design_name]
+        if len(matches) != 1 or matches[0][1] != dict(row):
             raise ValueError("per-design CSV row changed, is duplicated, or does not match")
-        source["csv_row_sha256"] = _sha(json.dumps(dict(row), sort_keys=True, ensure_ascii=False,
-                                                   allow_nan=False).encode("utf-8"))
+        source["csv_row"] = {"design": design_name, "index": matches[0][0]}
         source["model_scope"] = {
             "basis": "nonempty per-model CSV measurements; no inference of absent models",
             "observed_model_indices": sorted({int(m.group(1)) for k, v in row.items()

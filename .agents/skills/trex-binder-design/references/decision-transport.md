@@ -50,7 +50,7 @@ Invoke-Transport $ScpExe "$Options `"$LocalDecision`" ${SshAlias}:$RemoteDecisio
 $Respond = "'$ControllerPython' '$SkillCli' respond --mailbox '$Mailbox' --request-id '$RequestId' --response '$RemoteDecision'"
 $ReceiptText = Invoke-Transport $SshExe "-T $Options $SshAlias `"$Respond`"" 'respond'
 $Receipt = $ReceiptText | ConvertFrom-Json
-if ($Receipt.request_id -ne $RequestId -or $Receipt.status -ne 'accepted') {
+if ($Receipt.request_id -ne $RequestId -or $Receipt.status -notin @('accepted', 'consumed')) {
     throw 'Unexpected response receipt; inspect the authoritative request before retrying'
 }
 $Receipt
@@ -79,6 +79,6 @@ ssh -T -o BatchMode=yes -o ConnectTimeout=10 "$SSH_ALIAS" \
 
 ## 确认接收与消费
 
-保留上传结果、官方回执和实际退出码。`accepted` 表示服务器接受提交；随后用官方 `show` 或 `requests --all` 核对同一 request/session 的 `consumed`，才表示控制器读到了回复。后续候选合法性、筛选和 GPU dispatch 仍须单独核实。
+保留上传结果、实际请求和回复、官方回执与退出码。`accepted` 表示服务器接受提交。随后用官方 `show` 或 `requests --all` 核对同一请求 ID、会话 ID 和角色的 `consumed`，确认控制器读到了回复。后续还需核实候选是否合法、筛选结果和 GPU dispatch。
 
-若连接中断而没有回执，先重新读取该 request 的权威状态：`accepted` 或 `consumed` 时不要再提交；仍为 `waiting` 且未过 deadline 时可原样重试同一份决策；`expired`、`cancelled` 或身份不一致时停止重试，按恢复流程处理。不要修改 request、deadline 或历史状态文件。无论采用文件还是 stdin，提交前都核对 deadline，完整 JSON 的上限为 1 MiB。
+若连接中断而没有回执，重新读取同一请求，或向同一请求原样重试同一份 JSON。即使回复刚写入、状态还没更新，官方命令也会校验回复与请求的绑定，并在截止前恢复已落盘的有效回复。重复提交同一份 JSON 会返回已有的 `accepted` 或 `consumed` 回执；不同回复会被拒绝。看到 `expired`、`cancelled` 或身份不一致时，按恢复流程处理。保留原请求和截止时间，完整 JSON 的上限为 1 MiB。

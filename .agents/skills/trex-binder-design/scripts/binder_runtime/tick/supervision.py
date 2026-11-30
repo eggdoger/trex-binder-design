@@ -22,9 +22,7 @@ from ..selector import (
     high_cost_cap_for_evidence,
 )
 from ..supervisor import (
-    supervisor_system_prompt,
     SupervisorCallConfig,
-    build_user_prompt,
 )
 
 
@@ -286,18 +284,6 @@ def run_supervision_phase(
     selector_context = build_supervisor_selector_context(request)
     hypotheses = list(request.hypotheses)
     candidates = list(request.candidates)
-    supervisor_user_payload = (
-        build_user_prompt(
-            request.evidence,
-            hypotheses,
-            candidates,
-            selector_context=selector_context,
-        )
-        if hypotheses and candidates
-        else ""
-    )
-    supervisor_prompt_text = supervisor_system_prompt() + "\n" + supervisor_user_payload
-
     supervisor_started_at = clock()
     if not hypotheses or not candidates:
         supervisor_output = SupervisorOutput(
@@ -351,7 +337,6 @@ def run_supervision_phase(
         "supervisor",
         tick_id=request.tick_id,
         cfg_model=request.supervisor_config.model,
-        prompt_text=supervisor_prompt_text,
         raw_text=supervisor_output.raw_text,
         valid=supervisor_output.valid,
         fail_reason=supervisor_output.fail_reason,

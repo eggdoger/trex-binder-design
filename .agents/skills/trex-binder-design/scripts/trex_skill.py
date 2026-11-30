@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -92,7 +91,7 @@ def _json(value: object) -> None:
 
 
 def _request_page(request: dict[str, object], offset: int, limit: int) -> dict[str, object]:
-    """Slice verified immutable request content; lifecycle updates stay outside its hash."""
+    """Slice immutable request content without mixing in lifecycle updates."""
     if offset < 0:
         raise ValueError("--offset must be nonnegative")
     if not 1 <= limit <= SHOW_PAGE_MAX_LIMIT:
@@ -106,10 +105,9 @@ def _request_page(request: dict[str, object], offset: int, limit: int) -> dict[s
     end = min(offset + limit, total)
     return {
         **{key: request[key] for key in (
-            "version", "request_id", "session_id", "role", "prompt_hash",
+            "version", "request_id", "session_id", "role",
             "status", "deadline_at", "deadline_unix",
         )},
-        "payload_hash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
         "total": total,
         "offset": offset,
         "next_offset": end if end < total else None,

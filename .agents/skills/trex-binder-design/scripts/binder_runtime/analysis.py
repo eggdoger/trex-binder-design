@@ -10,7 +10,6 @@ import argparse
 import collections
 from datetime import datetime, timezone
 from dataclasses import fields
-import hashlib
 import json
 import math
 import re
@@ -21,6 +20,7 @@ from typing import Any, Iterable
 from .archive import Archive, RECORD_FILES
 from .archive_schema import archive_layout
 from .dispatch_outcomes import classify_dispatch_outcome, count_dispatch_outcomes
+from .execution.evaluation_only import SCOPE_NAME, read_state as read_evaluation_only_state
 from .execution.progress_checkpoint import read_runtime_metrics
 from .provenance import (
     PROVENANCE_SCHEMA,
@@ -34,8 +34,10 @@ SUMMARY_SCHEMA_VERSION = "binder_runtime.analysis-summary.v1"
 VALIDATION_SCHEMA_VERSION = "binder_runtime.archive-validation.v1"
 TRACE_ENTRY_SCHEMA_VERSION = "binder_runtime.decision-trace-entry.v1"
 TRACE_OUTPUT_SCHEMA_VERSION = "binder_runtime.decision-trace.v1"
-CODEX_PROVENANCE_SCHEMA = "binder.codex-provenance.v1"
-CODEX_OUTCOME_SCHEMA = "binder.codex-outcome.v1"
+CODEX_PROVENANCE_SCHEMA = "binder.codex-provenance.v2"
+CODEX_PROVENANCE_SCHEMAS = ("binder.codex-provenance.v1", CODEX_PROVENANCE_SCHEMA)
+CODEX_OUTCOME_SCHEMA = "binder.codex-outcome.v2"
+CODEX_OUTCOME_SCHEMAS = ("binder.codex-outcome.v1", CODEX_OUTCOME_SCHEMA)
 
 # These values identify deterministic system-origin candidates rather than
 # archived HypothesisCard rows. Keep the vocabulary explicit so a typo or a
@@ -53,6 +55,8 @@ SYSTEM_CANDIDATE_ORIGIN_IDS = frozenset(
 
 
 JSONL_FILES = tuple(RECORD_FILES.values())
+# Older records may retain this field. Read it as opaque historical metadata.
+_LEGACY_METADATA_FIELDS = {"llm_call_records.jsonl": frozenset({"prompt_hash"})}
 
 
 def _read_jsonl(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
@@ -91,31 +95,43 @@ def _require_archive_root(root: Path | str) -> Path:
     return resolved
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 def provenance_paths(root: Path) -> list[Path]:
     """Recognize embedded-runtime provenance and legacy read-only archives."""
     return sorted(set(root.glob("run_provenance*.json")) |
                   set(root.glob("codex_provenance_*.json")))
 
 
-def _valid_sha256(value: Any) -> bool:
-    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
-
-
 def _metadata(path: Path) -> dict[str, Any]:
-    if path.is_symlink() or path.stat().st_size > 4 * 1024 * 1024:
-        raise ValueError("metadata is a symlink or exceeds 4 MiB")
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 4 * 1024 * 1024:
+        raise ValueError("metadata must be a regular file and at most 4 MiB")
     value = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(value, dict):
         raise ValueError("metadata root must be a JSON object")
     return value
+
+
+def _linked_artifact(root: Path, declared: Any, kind: str) -> Any:
+    if not isinstance(declared, str) or not declared or not Path(declared).name:
+        raise ValueError("missing artifact path")
+    artifact = root / Path(declared).name
+    if artifact.is_symlink() or not artifact.is_file():
+        raise ValueError(f"linked artifact not found or unsafe: {artifact.name}")
+    try:
+        if kind == "structure":
+            from .output_identity import chain_sequences
+            return chain_sequences(artifact)
+        if kind == "yaml":
+            import yaml
+            try:
+                payload = yaml.safe_load(artifact.read_text(encoding="utf-8"))
+            except yaml.YAMLError as exc:
+                raise ValueError("invalid YAML") from exc
+            if not isinstance(payload, dict) or not payload:
+                raise ValueError("expected a nonempty campaign YAML object")
+            return payload
+        return _metadata(artifact)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ValueError(f"invalid linked artifact {artifact.name}: {exc}") from exc
 
 
 def _valid_timestamp(value: Any) -> bool:
@@ -143,38 +159,43 @@ def _validate_codex_provenance(root: Path, path: Path, value: dict[str, Any],
     label = value.get("model_label")
     if not isinstance(label, str) or not label.startswith("codex-external:") or not label[15:]:
         invalid("model_label")
-    for field in ("model_content_sha256", "token_usage"):
-        if field not in value or value[field] is not None:
-            invalid(field + " (external conversation value must remain unknown)")
+    if "token_usage" not in value or value["token_usage"] is not None:
+        invalid("token_usage (external conversation value must remain unknown)")
     if value.get("publication_model_parity") is not False:
         invalid("publication_model_parity")
-    for section, fields in {
-        "runtime_bundle": ("manifest_sha256",),
-        "transport": ("runner_sha256", "mailbox_sha256"),
-        "inputs": ("campaign_sha256", "target_pdb_sha256", "target_constraint_sha256", "resolved_sha256"),
-    }.items():
-        payload = value.get(section)
-        for field in fields:
-            if not isinstance(payload, dict) or not _valid_sha256(payload.get(field)):
-                invalid(f"{section}.{field}")
+    new_schema = value.get("schema_version") == CODEX_PROVENANCE_SCHEMA
+    for section in ("runtime_bundle", "transport", "inputs"):
+        if not isinstance(value.get(section), dict):
+            invalid(section)
+    if new_schema:
+        for section, fields in {
+            "runtime_bundle": ("root", "schema_version", "skill_version", "resume_contract"),
+            "transport": ("runner_path", "mailbox_path"),
+        }.items():
+            payload = value.get(section)
+            if isinstance(payload, dict):
+                for field in fields:
+                    if not isinstance(payload.get(field), str) or not payload[field].strip():
+                        invalid(f"{section}.{field}")
     inputs = value.get("inputs")
     if isinstance(inputs, dict):
-        for field, digest_field in (("input_path", "campaign_sha256"),
-                                    ("resolved_path", "resolved_sha256")):
-            declared = inputs.get(field)
-            if not isinstance(declared, str) or not declared:
-                invalid("inputs." + field)
-                continue
-            # Saved absolute paths may belong to the original execution host;
-            # immutable input artifacts are verified within this archive only.
-            artifact = root / Path(declared).name
+        artifacts = {"input_path": "yaml", "resolved_path": "json"}
+        if new_schema:
+            artifacts.update(target_pdb_path="structure", target_constraint_path="json")
+        loaded = {}
+        for field, kind in artifacts.items():
             try:
-                if artifact.is_symlink() or not artifact.is_file():
-                    errors.append(f"{path.name}: linked artifact not found or unsafe: {artifact.name}")
-                elif _sha256_file(artifact) != inputs.get(digest_field):
-                    errors.append(f"{path.name}: linked artifact SHA256 mismatch: {artifact.name}")
-            except OSError as exc:
-                errors.append(f"{path.name}: cannot read linked artifact {artifact.name}: {exc}")
+                loaded[field] = _linked_artifact(root, inputs.get(field), kind)
+            except (OSError, ValueError) as exc:
+                errors.append(f"{path.name}: inputs.{field}: {exc}")
+        if "target_constraint_path" in loaded:
+            chains = loaded["target_constraint_path"].get("chain_ids")
+            if (not isinstance(chains, list) or not chains
+                    or not all(isinstance(chain, str) and chain for chain in chains)
+                    or len(chains) != len(set(chains))):
+                invalid("inputs.target_constraint_path chain_ids")
+            elif "target_pdb_path" in loaded and not set(chains) <= set(loaded["target_pdb_path"]):
+                invalid("inputs.target_pdb_path does not contain the configured target chains")
     workers = value.get("worker_gpus")
     if not isinstance(workers, list) or not workers or any(not isinstance(item, str) or not item for item in workers):
         invalid("worker_gpus")
@@ -228,7 +249,8 @@ def codex_outcome_summaries(root: Path) -> tuple[list[dict[str, Any]], list[str]
             rows.append({"session_id": session, "status": "invalid_outcome", "exit_code": None})
             continue
         local_errors = []
-        if value.get("schema_version") != CODEX_OUTCOME_SCHEMA:
+        schema = value.get("schema_version")
+        if schema not in CODEX_OUTCOME_SCHEMAS:
             local_errors.append("schema_version")
         if value.get("session_id") != session or re.fullmatch(r"[0-9a-f]{32}", session) is None:
             local_errors.append("session_id/filename binding")
@@ -254,11 +276,12 @@ def codex_outcome_summaries(root: Path) -> tuple[list[dict[str, Any]], list[str]
                 if (not isinstance(request_id, str) or re.fullmatch(r"[0-9a-f]{32}", request_id) is None
                         or decision.get("file") != f"{request_id}.request.json"):
                     local_errors.append(f"decisions[{index}].request_id/file binding")
-                if not _valid_sha256(decision.get("request_sha256")):
-                    local_errors.append(f"decisions[{index}].request_sha256")
-                response_sha = decision.get("response_sha256")
-                if "response_sha256" not in decision or (response_sha is not None and not _valid_sha256(response_sha)):
-                    local_errors.append(f"decisions[{index}].response_sha256")
+                response_file = decision.get("response_file")
+                if schema == CODEX_OUTCOME_SCHEMA and (
+                    "response_file" not in decision or
+                    (response_file is not None and response_file != f"{request_id}.response.json")
+                ):
+                    local_errors.append(f"decisions[{index}].response_file binding")
         errors.extend(f"{path.name}: missing/invalid {field}" for field in local_errors)
         status = ("invalid_outcome" if local_errors else "controller_exit_unknown" if code is None
                   else "controller_exited" if code == 0 else "decision_stopped" if code == 75
@@ -502,7 +525,7 @@ def _group_by(
     return dict(grouped)
 
 
-def _dispatch_trace_row(row: dict[str, Any]) -> dict[str, Any]:
+def _dispatch_trace_row(row: dict[str, Any], *, include_identity: bool = False) -> dict[str, Any]:
     fields = (
         "candidate_id",
         "status",
@@ -513,9 +536,103 @@ def _dispatch_trace_row(row: dict[str, Any]) -> dict[str, Any]:
         "gpu_id",
         "score_credit_basis",
     )
+    if include_identity:
+        fields += ("tick_id", "launch_id", "dispatch_id", "attempt", "parent_result_id")
     projected = {field: row.get(field) for field in fields}
     projected["outcome"] = classify_dispatch_outcome(row)
     return projected
+
+
+def _evaluation_clustering(
+    state: dict[str, Any], target_ids: set[str], warnings: list[str]
+) -> dict[str, Any]:
+    scope = state["scope"]
+    if target_ids and scope["target_id"] not in target_ids:
+        raise ValueError("evaluation-only scope belongs to another target")
+    phase = state.get("phase")
+    report = {
+        "source": "evaluation_only_state",
+        "phase": phase,
+        "target_id": scope["target_id"],
+        "scope_id": scope["scope_id"],
+    }
+    if phase in ("activated", "evaluating"):
+        return {**report, "status": "pending"}
+    if phase not in ("completed", "incomplete"):
+        raise ValueError("invalid evaluation-only phase")
+
+    current = state.get("current")
+    evidence = current.get("evidence") if isinstance(current, dict) else None
+    if evidence is None:
+        warnings.append("final evaluation-only clustering evidence is missing")
+        return {**report, "status": "unavailable"}
+    if not isinstance(evidence, dict) or type(evidence.get("complete")) is not bool:
+        raise ValueError("invalid final evaluation-only clustering evidence")
+    if isinstance(evidence.get("error"), str) and evidence["error"]:
+        warnings.append(f"final evaluation-only clustering failed: {evidence['error']}")
+        return {**report, "status": "unavailable", "complete": False}
+
+    report.update(status="final", complete=evidence["complete"])
+    for tool in ("foldseek", "sequence"):
+        status = evidence.get(f"{tool}_status")
+        if not isinstance(status, str) or not status:
+            raise ValueError(f"invalid final evaluation-only {tool} status")
+        coverage = evidence.get(f"{tool}_coverage")
+        if coverage is not None and (
+            type(coverage) not in (int, float) or not 0 <= coverage <= 1
+        ):
+            raise ValueError(f"invalid final evaluation-only {tool} coverage")
+        report[f"{tool}_status"] = status
+        report[f"{tool}_coverage"] = coverage
+    for count_field in ("canonical_result_count", "strict_count",
+                        "structure_cluster_count", "sequence_cluster_count"):
+        count = evidence.get(count_field)
+        if count is not None and (type(count) is not int or count < 0):
+            raise ValueError(f"invalid final evaluation-only {count_field}")
+        report[count_field] = count
+    if not evidence["complete"]:
+        warnings.append(
+            "final evaluation-only clustering is incomplete "
+            f"(Foldseek {report['foldseek_status']!r}, sequence {report['sequence_status']!r})"
+        )
+    return report
+
+
+def _validation_clustering(
+    root: Path, latest: dict[str, Any], target_ids: set[str], warnings: list[str]
+) -> dict[str, Any] | None:
+    unavailable = {"source": "evaluation_only_state", "status": "unavailable"}
+    try:
+        state = read_evaluation_only_state(root)
+        if state is not None:
+            return _evaluation_clustering(state, target_ids, warnings)
+        if any(path.exists() or path.is_symlink()
+               for path in (root / SCOPE_NAME, root / "codex_execution_mode.json")):
+            warnings.append("evaluation-only state is missing for a persisted activation")
+            return unavailable
+    except (OSError, ValueError, RecursionError) as exc:
+        warnings.append(f"evaluation-only state is invalid: {exc}")
+        return unavailable
+
+    if not latest:
+        return None
+    status = latest.get("foldseek_su_status")
+    coverage = _finite(latest.get("foldseek_su_coverage"))
+    scope = latest.get("structure_dedup_scope")
+    if status != "ok":
+        warnings.append(f"latest Foldseek SU status is {status!r}")
+    if coverage is not None and coverage < 0.999:
+        warnings.append(f"latest Foldseek SU coverage is {coverage:.3f}, below 0.999")
+    if scope not in (None, "binder_chain"):
+        warnings.append(f"latest structure dedup scope is {scope!r}, not 'binder_chain'")
+    return {
+        "source": "latest_evidence",
+        "foldseek_status": status,
+        "foldseek_coverage": coverage,
+        "structure_dedup_scope": scope,
+        "sequence_status": latest.get("sequence_dedup_status"),
+        "sequence_coverage": _finite(latest.get("sequence_dedup_coverage")),
+    }
 
 
 def validate_archive(root: Path) -> dict[str, Any]:
@@ -535,6 +652,7 @@ def validate_archive(root: Path) -> dict[str, Any]:
             "skipped_records": {},
             "target_ids": [],
             "provenance_files": [],
+            "clustering": None,
             "lineage_references": {
                 "total": 0,
                 "candidate_only": 0,
@@ -569,6 +687,7 @@ def validate_archive(root: Path) -> dict[str, Any]:
             )
         stream_schema = layout_by_file[file_name]
         fields_by_name = {field["name"]: field for field in stream_schema["fields"]}
+        legacy_fields = _LEGACY_METADATA_FIELDS.get(file_name, ())
         for record_number, row in enumerate(streams[file_name], start=1):
             missing = sorted(
                 field_name
@@ -579,7 +698,7 @@ def validate_archive(root: Path) -> dict[str, Any]:
                 errors.append(
                     f"{file_name}:record {record_number}: missing required fields: {missing}"
                 )
-            unknown = sorted(set(row) - set(fields_by_name))
+            unknown = sorted(set(row).difference(fields_by_name, legacy_fields))
             if unknown:
                 errors.append(
                     f"{file_name}:record {record_number}: unknown fields: {unknown}"
@@ -757,7 +876,7 @@ def validate_archive(root: Path) -> dict[str, Any]:
         errors.append(f"archive contains multiple target_ids: {sorted(target_ids)}")
     if not streams["evidence_summaries.jsonl"]:
         warnings.append(
-            "no EvidenceSummary rows; endpoint and controller state are unavailable"
+            "no EvidenceSummary rows; adaptive planning snapshot is unavailable"
         )
     if not streams["dispatch_records.jsonl"]:
         warnings.append(
@@ -779,19 +898,14 @@ def validate_archive(root: Path) -> dict[str, Any]:
                 errors.append(f"{path.name}: provenance root must be a JSON object")
                 continue
             if path.name.startswith("codex_provenance_"):
-                if value.get("schema_version") != CODEX_PROVENANCE_SCHEMA:
+                if value.get("schema_version") not in CODEX_PROVENANCE_SCHEMAS:
                     errors.append(f"{path.name}: unsupported provenance schema: {value.get('schema_version')!r}")
                 else:
                     _validate_codex_provenance(root, path, value, errors, warnings)
                 continue
-            for section, digest_key in (
-                ("source", "tree_sha256"),
-                ("target", "pdb_sha256"),
-                ("model", "content_sha256"),
-            ):
-                component = value.get(section)
-                if not isinstance(component, dict) or not component.get(digest_key):
-                    errors.append(f"{path.name}: missing {section}.{digest_key}")
+            for section in ("source", "target", "model"):
+                if not isinstance(value.get(section), dict):
+                    errors.append(f"{path.name}: missing or invalid {section}")
             schema_version = value.get("schema_version")
             if (
                 schema_version is not None
@@ -808,24 +922,8 @@ def validate_archive(root: Path) -> dict[str, Any]:
                 if not isinstance(prompt_roles, dict):
                     prompt_roles = {}
                 for role in ("planner", "supervisor", "critic"):
-                    role_payload = prompt_roles.get(role)
-                    prompt_sha = (
-                        role_payload.get("system_prompt_sha256")
-                        if isinstance(role_payload, dict)
-                        else None
-                    )
-                    if (
-                        not isinstance(prompt_sha, str)
-                        or len(prompt_sha) != 64
-                        or any(
-                            character not in "0123456789abcdef"
-                            for character in prompt_sha
-                        )
-                    ):
-                        errors.append(
-                            f"{path.name}: missing/invalid "
-                            f"prompts.roles.{role}.system_prompt_sha256"
-                        )
+                    if not isinstance(prompt_roles.get(role), dict):
+                        errors.append(f"{path.name}: missing or invalid prompts.roles.{role}")
                 campaign = value.get("campaign")
                 if campaign is not None:
                     if not isinstance(campaign, dict):
@@ -833,35 +931,12 @@ def validate_archive(root: Path) -> dict[str, Any]:
                             f"{path.name}: campaign provenance must be an object"
                         )
                     else:
-                        for artifact_key in (
-                            "input_artifact",
-                            "resolved_artifact",
-                        ):
-                            declared = campaign.get(artifact_key)
-                            expected_sha = campaign.get(f"{artifact_key}_sha256")
-                            if not declared or not expected_sha:
-                                errors.append(
-                                    f"{path.name}: missing "
-                                    f"campaign.{artifact_key} linkage"
-                                )
-                                continue
-                            artifact_path = root / Path(str(declared)).name
-                            if not artifact_path.is_file():
-                                errors.append(
-                                    f"{path.name}: linked artifact not found: "
-                                    f"{artifact_path.name}"
-                                )
-                            elif _sha256_file(artifact_path) != expected_sha:
-                                errors.append(
-                                    f"{path.name}: linked artifact SHA256 "
-                                    f"mismatch: {artifact_path.name}"
-                                )
-                        source_sha = campaign.get("source_sha256")
-                        input_sha = campaign.get("input_artifact_sha256")
-                        if source_sha and input_sha and source_sha != input_sha:
-                            errors.append(
-                                f"{path.name}: campaign source/input SHA256 " "mismatch"
-                            )
+                        for artifact_key, kind in (("input_artifact", "yaml"),
+                                                   ("resolved_artifact", "json")):
+                            try:
+                                _linked_artifact(root, campaign.get(artifact_key), kind)
+                            except (OSError, ValueError) as exc:
+                                errors.append(f"{path.name}: campaign.{artifact_key}: {exc}")
 
     controller_outcomes, outcome_errors, outcome_warnings = codex_outcome_summaries(root)
     errors.extend(outcome_errors)
@@ -871,21 +946,7 @@ def validate_archive(root: Path) -> dict[str, Any]:
         if streams["evidence_summaries.jsonl"]
         else {}
     )
-    if latest:
-        if latest.get("foldseek_su_status") != "ok":
-            warnings.append(
-                f"latest Foldseek SU status is {latest.get('foldseek_su_status')!r}"
-            )
-        coverage = _finite(latest.get("foldseek_su_coverage"))
-        if coverage is not None and coverage < 0.999:
-            warnings.append(
-                f"latest Foldseek SU coverage is {coverage:.3f}, below 0.999"
-            )
-        scope = latest.get("structure_dedup_scope")
-        if scope not in (None, "binder_chain"):
-            warnings.append(
-                f"latest structure dedup scope is {scope!r}, not 'binder_chain'"
-            )
+    clustering = _validation_clustering(root, latest, target_ids, warnings)
     return {
         "schema_version": VALIDATION_SCHEMA_VERSION,
         "ok": not errors,
@@ -898,6 +959,7 @@ def validate_archive(root: Path) -> dict[str, Any]:
         "provenance_files": [path.name for path in provenance],
         "controller_outcomes": controller_outcomes,
         "lineage_references": lineage_references,
+        "clustering": clustering,
     }
 
 
@@ -913,7 +975,7 @@ def decision_trace(root: Path, *, limit: int = 10) -> list[dict[str, Any]]:
     dispatches = _records(root, "dispatch_records.jsonl")
 
     ticks = [str(row.get("tick_id")) for row in evidence if row.get("tick_id")]
-    selected_ticks = ticks[-max(1, limit) :]
+    evidence_ticks = set(ticks)
     evidence_by_tick = {str(row.get("tick_id")): row for row in evidence}
     supervisor_by_tick = {str(row.get("tick_id")): row for row in supervisors}
     hypotheses_by_tick = {
@@ -930,8 +992,48 @@ def decision_trace(root: Path, *, limit: int = 10) -> list[dict[str, Any]]:
         for candidate_id, rows in candidate_rows_by_id.items()
         if len(rows) == 1
     }
-    launches_by_tick = _group_by(launches, "tick_id")
-    dispatch_by_tick = _group_by(dispatches, "tick_id")
+    evaluation_launches_by_tick: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    launch_routes: dict[tuple[str, str], tuple[str, bool]] = {}
+    launches_by_tick: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    launch_id_counts = collections.Counter(_string_values(launches, "launch_id"))
+    for row in launches:
+        resource = row.get("resource_class_concrete")
+        tick = row.get("tick_id")
+        has_tick = isinstance(tick, str) and bool(tick)
+        evaluation_only = (
+            has_tick and isinstance(resource, dict) and resource.get("source") == "evaluation_only"
+        )
+        if evaluation_only:
+            evaluation_launches_by_tick[tick].append(row)
+        else:
+            launches_by_tick[str(row.get("tick_id", "<missing>"))].append(row)
+        launch_id = row.get("launch_id")
+        candidate_id = row.get("candidate_id")
+        if (has_tick and isinstance(launch_id, str) and launch_id_counts[launch_id] == 1
+                and isinstance(candidate_id, str) and candidate_id):
+            launch_routes[launch_id, candidate_id] = (tick, evaluation_only)
+
+    evaluation_dispatches_by_tick: dict[str, list[tuple[dict[str, Any], bool]]] = collections.defaultdict(list)
+    dispatch_by_tick: dict[str, list[tuple[dict[str, Any], bool]]] = collections.defaultdict(list)
+    dispatch_fallback_ticks: set[str] = set()
+    for row in dispatches:
+        launch_id = row.get("launch_id")
+        candidate_id = row.get("candidate_id")
+        route = (launch_routes.get((launch_id, candidate_id))
+                 if isinstance(launch_id, str) and isinstance(candidate_id, str) else None)
+        tick = str(row.get("tick_id", "<missing>"))
+        if route is not None:
+            launch_tick, evaluation_only = route
+            if evaluation_only:
+                # Resumed workers can record a different tick from their queue decision.
+                evaluation_dispatches_by_tick[launch_tick].append((row, True))
+                continue
+            if tick not in evidence_ticks and launch_tick in evidence_ticks:
+                # Show otherwise invisible work beside its original recorded intent.
+                dispatch_by_tick[launch_tick].append((row, True))
+                dispatch_fallback_ticks.add(launch_tick)
+                continue
+        dispatch_by_tick[tick].append((row, False))
 
     hypothesis_ticks: list[str] = []
     action_ticks: list[str] = []
@@ -942,76 +1044,86 @@ def decision_trace(root: Path, *, limit: int = 10) -> list[dict[str, Any]]:
             hypothesis_ticks.append(tick)
         if launches_by_tick.get(tick) or dispatch_by_tick.get(tick):
             action_ticks.append(tick)
-    selected_ticks = (hypothesis_ticks or action_ticks or ticks)[-max(1, limit) :]
+    selected_adaptive_ticks = set(hypothesis_ticks or action_ticks or ticks) | dispatch_fallback_ticks
+    trace_ticks = [(tick, False) for tick in ticks if tick in selected_adaptive_ticks]
+    # Evaluation-only is a one-way transition, and its queue log is append-only.
+    trace_ticks.extend((tick, True) for tick in evaluation_launches_by_tick)
 
     output: list[dict[str, Any]] = []
-    for tick in selected_ticks:
-        ev = evidence_by_tick.get(tick, {})
-        supervisor = supervisor_by_tick.get(tick, {})
+    for tick, evaluation_only in trace_ticks[-limit:]:
         trailing_tick = re.search(r"(\d+)$", tick)
         hypothesis_key = str(int(trailing_tick.group(1))) if trailing_tick else tick
-        cards = hypotheses_by_tick.get(hypothesis_key, [])
-        launch_rows = launches_by_tick.get(tick, [])
-        dispatch_rows = dispatch_by_tick.get(tick, [])
+        if evaluation_only:
+            ev, supervisor, cards = {}, {}, []
+            launch_rows = evaluation_launches_by_tick[tick]
+            dispatch_rows = evaluation_dispatches_by_tick.get(tick, [])
+        else:
+            ev = evidence_by_tick.get(tick, {})
+            supervisor = supervisor_by_tick.get(tick, {})
+            cards = hypotheses_by_tick.get(hypothesis_key, [])
+            launch_rows = launches_by_tick.get(tick, [])
+            dispatch_rows = dispatch_by_tick.get(tick, [])
         launched_candidates = []
         for launch in launch_rows:
             candidate_id = str(launch.get("candidate_id"))
             candidate_matches = candidate_rows_by_id.get(candidate_id, [])
             candidate = candidate_by_id.get(candidate_id, {})
-            launched_candidates.append(
-                {
-                    "candidate_id": launch.get("candidate_id"),
-                    "candidate_join_status": (
-                        "unique"
-                        if len(candidate_matches) == 1
-                        else "missing"
-                        if not candidate_matches
-                        else "ambiguous"
-                    ),
-                    "candidate_match_count": len(candidate_matches),
-                    "launch_status": launch.get("status"),
-                    "family": candidate.get("method_family"),
-                    "operator": candidate.get("operator_id"),
-                    "mode": candidate.get("supervisor_mode"),
-                    "config_delta": candidate.get("config_delta", {}),
-                    "expected_signal": candidate.get("expected_signal"),
-                    "why": launch.get("why"),
-                }
-            )
-        output.append(
-            {
-                "schema_version": TRACE_ENTRY_SCHEMA_VERSION,
-                "tick_id": tick,
-                "state_label": ev.get("state_label"),
-                "diagnostic_driver": ev.get("diagnostic_driver_tldr"),
-                "strict_count": ev.get("strict_count"),
-                "run_su_count": ev.get("run_su_count"),
-                "su_per_worker_wall_gpu_h": ev.get(
-                    "run_su_per_worker_wall_gpu_h_total"
+            launch_entry = {
+                "candidate_id": launch.get("candidate_id"),
+                "candidate_join_status": (
+                    "unique"
+                    if len(candidate_matches) == 1
+                    else "missing"
+                    if not candidate_matches
+                    else "ambiguous"
                 ),
-                "hypotheses": [
-                    {
-                        "hypothesis_id": card.get("hypothesis_id"),
-                        "claim": card.get("claim"),
-                        "mode_affinity": card.get("mode_affinity"),
-                        "evidence_refs": card.get("evidence_refs"),
-                        "recommended_action_families": card.get(
-                            "recommended_action_families"
-                        ),
-                        "reasoning_trace": card.get("reasoning_trace"),
-                    }
-                    for card in cards
-                ],
-                "supervisor": {
-                    "mode_mixture": supervisor.get("mode_mixture"),
-                    "fallback_used": supervisor.get("fallback_used"),
-                    "clamps_applied": supervisor.get("clamps_applied", []),
-                    "rationale": supervisor.get("rationale"),
-                },
-                "launches": launched_candidates,
-                "dispatches": [_dispatch_trace_row(row) for row in dispatch_rows],
+                "candidate_match_count": len(candidate_matches),
+                "launch_status": launch.get("status"),
+                "family": candidate.get("method_family"),
+                "operator": candidate.get("operator_id"),
+                "mode": candidate.get("supervisor_mode"),
+                "config_delta": candidate.get("config_delta", {}),
+                "expected_signal": candidate.get("expected_signal"),
+                "why": launch.get("why"),
             }
-        )
+            if evaluation_only:
+                launch_entry["launch_id"] = launch.get("launch_id")
+                launch_entry["parent_result_id"] = candidate.get("parent_result_id")
+            launched_candidates.append(launch_entry)
+        entry = {
+            "schema_version": TRACE_ENTRY_SCHEMA_VERSION,
+            "tick_id": tick,
+            "state_label": ev.get("state_label"),
+            "diagnostic_driver": ev.get("diagnostic_driver_tldr"),
+            "strict_count": ev.get("strict_count"),
+            "run_su_count": ev.get("run_su_count"),
+            "su_per_worker_wall_gpu_h": ev.get("run_su_per_worker_wall_gpu_h_total"),
+            "hypotheses": [
+                {
+                    "hypothesis_id": card.get("hypothesis_id"),
+                    "claim": card.get("claim"),
+                    "mode_affinity": card.get("mode_affinity"),
+                    "evidence_refs": card.get("evidence_refs"),
+                    "recommended_action_families": card.get("recommended_action_families"),
+                    "reasoning_trace": card.get("reasoning_trace"),
+                }
+                for card in cards
+            ],
+            "supervisor": {
+                "mode_mixture": supervisor.get("mode_mixture"),
+                "fallback_used": supervisor.get("fallback_used"),
+                "clamps_applied": supervisor.get("clamps_applied", []),
+                "rationale": supervisor.get("rationale"),
+            },
+            "launches": launched_candidates,
+            "dispatches": [
+                _dispatch_trace_row(row, include_identity=include_identity)
+                for row, include_identity in dispatch_rows
+            ],
+        }
+        if evaluation_only:
+            entry["source"] = "evaluation_only"
+        output.append(entry)
     return output
 
 
@@ -1065,15 +1177,18 @@ def _print_summary(payload: dict[str, Any]) -> None:
 
 def _print_trace(payload: list[dict[str, Any]]) -> None:
     if not payload:
-        print("No evidence-backed decision ticks found.")
+        print("No archived decision or evaluation-only queue entries found.")
         return
     for index, tick in enumerate(payload):
         if index:
             print()
-        print(
-            f"{tick['tick_id']}: state={tick['state_label']} "
-            f"strict={tick['strict_count']} SU={tick['run_su_count']}"
-        )
+        if tick.get("source") == "evaluation_only":
+            print(f"{tick['tick_id']}: evaluation-only queue")
+        else:
+            print(
+                f"{tick['tick_id']}: state={tick['state_label']} "
+                f"strict={tick['strict_count']} SU={tick['run_su_count']}"
+            )
         print(f"  diagnostic: {tick['diagnostic_driver'] or '<not recorded>'}")
         print(
             "  hypotheses: "
@@ -1151,6 +1266,8 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"ERROR: {item}")
                 for item in payload["warnings"]:
                     print(f"WARN:  {item}")
+                if payload["clustering"] is not None:
+                    print("Clustering " + json.dumps(payload["clustering"], sort_keys=True))
                 print(
                     "Records: " + json.dumps(payload["record_counts"], sort_keys=True)
                 )

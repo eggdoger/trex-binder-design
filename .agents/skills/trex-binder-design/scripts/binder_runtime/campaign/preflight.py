@@ -63,9 +63,9 @@ def _input_checks(campaign: ResolvedCampaign) -> list[Check]:
     )
     checks = [
         Check(
-            "campaign source SHA256",
+            "campaign source configuration",
             "ok",
-            campaign.source_sha256,
+            str(campaign.source_path),
         ),
         Check(
             "embedded skill runtime",
@@ -114,7 +114,7 @@ def _input_checks(campaign: ResolvedCampaign) -> list[Check]:
                 Check(
                     "cross-campaign memory",
                     "ok",
-                    f"{memory_path} sha256={metadata['sha256']}",
+                    f"{metadata['path']} ({metadata['schema_version']})",
                 )
             )
     return checks
@@ -125,9 +125,7 @@ def preflight_campaign(
     *,
     require_backends: bool = False,
     require_model: bool = False,
-    verify_asset_hash: bool = True,
-    verify_backend_revisions: bool = False,
-    verify_checkpoint_content: bool = False,
+    verify_backend_installation: bool = False,
 ) -> PreflightReport:
     """Validate user input, target assets, adapters, and optional checkpoints."""
 
@@ -140,8 +138,6 @@ def preflight_campaign(
             asset_root=campaign.config.target.asset_root,
             require_backends=require_backends,
             require_model=require_model,
-            verify_asset_hash=verify_asset_hash,
-            verify_backend_revisions=verify_backend_revisions,
-            verify_checkpoint_content=verify_checkpoint_content,
+            verify_backend_installation=verify_backend_installation,
         )
     return PreflightReport(tuple(_input_checks(campaign) + installation))

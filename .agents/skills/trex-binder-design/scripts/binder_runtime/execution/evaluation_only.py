@@ -26,37 +26,53 @@ from .score_conversion_scheduling import (
 )
 
 STATE_NAME = "evaluation_only_state.json"
-SCHEMA = "binder.evaluation-only.v1"
+SCOPE_NAME = "evaluation_only_scope.json"
+SCHEMA = "binder.evaluation-only.v2"
 
 
-def _digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
-                                    allow_nan=False).encode()).hexdigest()
-
-
-def read_state(root):
-    path = Path(root) / STATE_NAME
+def _read_document(path):
     if path.is_symlink():
-        raise ValueError("evaluation-only state must not be a symlink")
+        raise ValueError(f"{path.name} must not be a symlink")
     if not path.exists():
         return None
-    if path.is_symlink() or path.stat().st_size > 16 * 1024 * 1024:
-        raise ValueError("invalid evaluation-only state file")
+    if not path.is_file() or path.stat().st_size > 16 * 1024 * 1024:
+        raise ValueError(f"invalid evaluation-only file: {path.name}")
     value = json.loads(path.read_text(encoding="utf-8"))
-    scope = value.get("scope") if isinstance(value, dict) else None
-    if (not isinstance(value, dict) or value.get("schema_version") != SCHEMA or not isinstance(scope, dict)
-            or value.get("scope_sha256") != _digest(scope)
-            or not isinstance(scope.get("target_id"), str)
-            or not isinstance(scope.get("scope_id"), str)
-            or any(not isinstance(scope.get(key), list)
-                   or any(not isinstance(item, str) for item in scope[key])
-                   for key in ("base_result_ids", "active_generation_candidate_ids", "suspended_candidate_ids"))):
-        raise ValueError("invalid evaluation-only scope or hash")
+    if not isinstance(value, dict):
+        raise ValueError(f"expected a JSON object in {path.name}")
     return value
 
 
-def write_state(root, value):
-    path = Path(root) / STATE_NAME
+def _validate_scope(scope):
+    if not isinstance(scope, dict):
+        raise ValueError("invalid evaluation-only scope")
+    for field in ("target_id", "scope_id", "activated_at"):
+        if not isinstance(scope.get(field), str) or not scope[field]:
+            raise ValueError(f"invalid evaluation-only scope field: {field}")
+    for field in ("base_result_ids", "active_generation_candidate_ids", "suspended_candidate_ids"):
+        items = scope.get(field)
+        if (not isinstance(items, list) or not all(isinstance(item, str) and item for item in items)
+                or len(items) != len(set(items))):
+            raise ValueError(f"invalid evaluation-only scope IDs: {field}")
+    return scope
+
+
+def read_state(root):
+    root = Path(root)
+    value = _read_document(root / STATE_NAME)
+    if value is None:
+        return None
+    scope = _validate_scope(value.get("scope"))
+    version = value.get("schema_version")
+    if version == SCHEMA:
+        if _read_document(root / SCOPE_NAME) != scope:
+            raise ValueError("evaluation-only scope differs from the saved activation scope")
+    elif version != "binder.evaluation-only.v1":
+        raise ValueError("unsupported evaluation-only state schema")
+    return value
+
+
+def _write_document(path, value, *, replace):
     if path.is_symlink():
         raise ValueError("evaluation-only state must not be a symlink")
     encoded = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True,
@@ -67,9 +83,25 @@ def write_state(root, value):
             stream.write(encoded)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        if replace:
+            os.replace(temporary, path)
+        else:
+            os.link(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)
+
+
+def write_state(root, value):
+    root = Path(root)
+    scope = _validate_scope(value["scope"])
+    if value["schema_version"] == SCHEMA:
+        path = root / SCOPE_NAME
+        saved = _read_document(path)
+        if saved is None:
+            _write_document(path, scope, replace=False)
+        elif saved != scope:
+            raise ValueError("evaluation-only scope differs from the saved activation scope")
+    _write_document(root / STATE_NAME, value, replace=True)
 
 
 def is_system_canonical(candidate):
@@ -90,6 +122,14 @@ def activate_scope(archive, *, target_id, pool, pending, session_id,
     if state is not None:
         if state["scope"]["target_id"] != target_id:
             raise ValueError("evaluation-only scope belongs to another target")
+        return state
+    saved_scope = _read_document(archive.root / SCOPE_NAME)
+    if saved_scope is not None:
+        scope = _validate_scope(saved_scope)
+        if scope["target_id"] != target_id:
+            raise ValueError("evaluation-only scope belongs to another target")
+        state = {"schema_version": SCHEMA, "scope": scope, "phase": "activated", "current": None}
+        write_state(archive.root, state)
         return state
     actions = {row.candidate_id: row for row in archive.iter_records(ActionCandidate)}
     started = {row.candidate_id for row in archive.iter_records(DispatchRecord) if row.status == "started"}
@@ -114,8 +154,7 @@ def activate_scope(archive, *, target_id, pool, pending, session_id,
                                            if not is_system_canonical(actions.get(cid))}),
         "scope_recovered_after_mode_only_crash": bool(mode_already_persisted),
     }
-    state = {"schema_version": SCHEMA, "scope": scope, "scope_sha256": _digest(scope),
-             "phase": "activated", "current": None}
+    state = {"schema_version": SCHEMA, "scope": scope, "phase": "activated", "current": None}
     write_state(archive.root, state)
     return state
 

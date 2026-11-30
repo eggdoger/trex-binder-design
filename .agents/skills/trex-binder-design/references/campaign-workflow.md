@@ -10,12 +10,14 @@
 "$SKILL_PYTHON" "$SKILL_DIR/scripts/trex_skill.py" init --config "$CONFIG" \
   --target "$TARGET_LABEL" --target-constraint "$CONSTRAINT_JSON" \
   --target-pdb "$TARGET_PDB" --worker-gpus "$WORKER_GPU_IDS" \
-  --hours "$CAMPAIGN_HOURS" --output "$ARCHIVE"
+  --hours "$CAMPAIGN_HOURS" --output "$ARCHIVE" --families "$ENABLED_FAMILIES"
 ```
 
 `init` 不覆盖文件。自定义靶标提供实际 PDB 和约束 JSON；约束数据结构见 `scripts/binder_runtime/schemas.py` 的 `TargetConstraint`，不要把 toy/synthetic 测试输入当作研究数据。已确认的注册靶标可使用 `--asset-root`，资源解析使用包内 registry 与提供的资产。
 
-随后编辑服务器上 YAML 的 `backends`，填实际后端仓库、环境、权重与聚类工具路径。只启用已确认的行动类型；`--families` 接受逗号分隔列表。`init` 的配置不代表这些后端已安装，不能跳过检查。
+首跑使用尚不存在或为空的 `ARCHIVE`。把 `CONFIG` 放在归档目录外。如果 `MAILBOX` 位于归档内，让 `start` 创建它。
+
+`ENABLED_FAMILIES` 是已确认启用的行动类型，以逗号分隔。只配置了 BindCraft 最小流程时设为 `bindcraft`，有效配置会自动纳入独立复评。省略 `--families` 会启用所有内置类型。然后编辑服务器上 YAML 的 `backends`，填实际后端仓库、环境、权重与聚类工具路径，再执行 `check`。
 
 启用 Complexa 且使用后端未注册的自定义靶标时，每个生成动作的 `config_delta` 都必须显式提供 `target_length_min` 和 `target_length_max`，由当前 Codex 根据任务选择 binder 长度范围。缺少范围的动作会被跳过，不会代填。skill 会将实际 PDB、选定链、残基编号和热点传给后端；插入码等无法准确表达的输入会在检查时拒绝。使用后端已注册名称时，实际输入必须与注册的裁剪范围一致，否则改用准确描述该输入的自定义名称或提供明确裁剪的结构。
 
@@ -25,7 +27,7 @@
 "$SKILL_PYTHON" "$SKILL_DIR/scripts/trex_skill.py" check --config "$CONFIG"
 ```
 
-检查包含实际输入、资产、后端版本、包哈希和归档恢复资格。失败时解决报告中的具体问题。成功仍不证明 GPU 推理已经通过。
+检查覆盖输入与配置、必需包文件、后端版本与资产、工具运行接口和归档恢复条件。它也会用配置的后端解释器做有时限的 CPU 导入检查，报告缺失依赖、解释器启动失败或超时。真实 GPU 推理需单独验收。
 
 ## 启动与响应
 
@@ -49,7 +51,7 @@
   --request-id "$REQUEST_ID" --offset 0 --limit 6000
 ```
 
-`--offset` 或 `--limit` 任一参数会启用分页，缺省偏移为 0、页长为 6000，上限 8000。偏移、页长和 `total` 均按 Unicode 码点计数，不是字节或 token。按返回的 `next_offset` 继续调用，直到它为 `null`；每页都须读全，若工具仍截断则缩小 `--limit`，从该页偏移重新读取。跨页核对 `request_id`、`session_id`、`role`、`prompt_hash`、`payload_hash` 与 `total` 一致，将 JSON 解码后的 `text` 依序拼接，长度应为 `total`，其 UTF-8 SHA-256 应为 `payload_hash`。
+`--offset` 或 `--limit` 任一参数会启用分页，缺省偏移为 0、页长为 6000，上限 8000。偏移、页长和 `total` 均按 Unicode 码点计数。按返回的 `next_offset` 继续调用，直到它为 `null`。每页都须读全，若工具仍截断则缩小 `--limit`，从该页偏移重新读取。跨页核对协议版本、`request_id`、`session_id`、`role`、deadline 和 `total` 一致，并检查偏移连续。将 JSON 解码后的 `text` 依序拼接，核对长度为 `total`，解析完整请求 JSON。
 
 分页文本是稳定排序的完整请求 JSON，仅排除会变动的 `status`、`status_updated_at`、`reason`；当前 `status` 和固定 deadline 另列在每页顶层，每次读取仍验证权威请求及状态绑定。当前 Codex 必须读完全部页中的 `system`、`messages` 和证据后才决策，不能仅保存文件或根据截断片段补造判断。分页不延长请求中的固定 deadline；默认决策窗口为 900 秒，剩余 campaign 时间更短时以实际 deadline 为准。若未读全、跨页不一致或请求已不再等待，不提交决策，说明原因并按停止与恢复流程处理。
 
@@ -58,7 +60,7 @@
   --request-id "$REQUEST_ID" --response "$DECISION_JSON"
 ```
 
-决策 JSON 的持久副本保存在服务器。优先采用 [可靠决策传输](decision-transport.md) 的流程：保存唯一 UTF-8 JSON、SCP 上传、非交互 SSH 调用 `respond --response <远程文件>`，检查退出码和返回状态。macOS 与 Windows PowerShell 模板均无需本地 Python。`--response -` 仍可用于具有明确 EOF 的非 TTY 管道；不要通过交互终端或 ConPTY 输入长 JSON，也不要把终端回显当作提交成功。JSON 作为数据传输，不能拼接为 shell 代码。最大响应为 1 MiB。脚本生成信封并绑定 UUID、session、role、prompt hash 与 deadline，拒绝晚到/重复/取消后的提交。
+决策 JSON 的持久副本保存在服务器。优先采用 [可靠决策传输](decision-transport.md) 的流程，保存唯一 UTF-8 JSON，再用 SCP 上传并以非交互 SSH 调用 `respond --response <远程文件>`，检查退出码和返回状态。macOS 与 Windows PowerShell 模板均无需本地 Python。`--response -` 仍可用于具有明确 EOF 的非 TTY 管道；不要通过交互终端或 ConPTY 输入长 JSON，也不要把终端回显当作提交成功。JSON 作为数据传输，不能拼接为 shell 代码。最大响应为 1 MiB。脚本按协议版本、请求 ID、会话 ID 与角色绑定决策。连接中断可原样重试同一回复；已过期或取消的请求，以及与已有回复不同的提交，会被拒绝。
 
 `accepted` 仅表示传输接受，`consumed` 表示执行器读到，之后还需内容校验和筛选。观察 dispatch/结果，不将回复状态当作 GPU 任务完成。
 
@@ -99,7 +101,7 @@ Complexa 内部 AF2 奖励仅用于搜索及诊断，最终结构仍通过独立
 
 复评排队不受生成探索的路线份额限制，仍检查父产物、文件、协议、失败记录和实际剩余预算。每次启动需要满足 AF2 运行与清理预留，不延长原 campaign 预算。缺文件、已失败或预算不足的项目逐项报告，不能承诺所有产物一定评完。`status` 读取独立的 `evaluation_only_state.json` 收尾状态；有未完成项时返回 `76`，显式停止仍返回 `75`，正常排空返回 `0`。这些退出码均不表示实验结合成功。
 
-模式保存在归档中，使用普通 `start` 恢复也继续复评模式；本版不支持在该归档重新开启生成，新增设计需新建 campaign。`stop` 可随时停止此模式的一切新增派发。请求提交后继续核对 worker、控制器与 Slurm 最终状态。
+模式和固定的复评范围保存在归档中。恢复时核对实际范围记录，使用普通 `start` 也继续复评模式。新增设计需新建 campaign。`stop` 可随时停止此模式的一切新增派发。请求提交后继续核对 worker、控制器与 Slurm 最终状态。
 
 ### 停止全部新增派发
 
@@ -119,12 +121,16 @@ Complexa 内部 AF2 奖励仅用于搜索及诊断，最终结构仍通过独立
 
 取消、超时、无效最终决策、abstain 或空决策停止新增任务并进入 worker 收尾，返回 `75`。取消请求不等于 GPU 进程已停止；需要立即结束 allocation 时使用已授权的调度器取消操作。
 
-单次等待默认 900 秒，允许设置 `(0, 3600]` 秒，且不能超过剩余 campaign 时长；读取请求不重置倒计时。等待期间，同一控制器线程持续监督已有 worker，处理完成产物、超时和进度保存，不启动新的后端。当前请求使用发布时的证据快照，哈希不变；等待中新增的结果会进入后续科学决策。停止信号在等待和监督前后检查；一次输出解析或进程终止仍可能占用时间，不能保证即时返回。
+单次等待默认 900 秒，允许设置 `(0, 3600]` 秒，且不能超过剩余 campaign 时长；读取请求不重置倒计时。等待期间，同一控制器线程持续监督已有 worker，处理完成产物、超时和进度保存，不启动新的后端。当前请求保留发布时的证据快照，等待中新增的结果会进入后续科学决策。停止信号在等待和监督前后检查；一次输出解析或进程终止仍可能占用时间，不能保证即时返回。
 
 批次 watchdog 独立计时，等待决策不会延长单批预算。最后每个 worker 可等待最多 600 秒收尾，同时遵守已设置的批次时限；调度器负责整个 allocation 的硬截止。此版本仍需要 Codex 会话持续响应；更长的决策窗口用于容纳完整读取和会话处理延迟，不代表无人值守决策。
 
 同一 archive 和 mailbox 只能有一个活动执行器。恢复前确认旧控制器及 worker 均已结束，累计原 campaign 时间。使用同一配置重启会生成新 session；不消费旧回复，但可继续之前已验证的待调度选择。部分中止 tick 已写入的证据不删除，也不能从头重播。
 
-本版只恢复本独立 bundle 创建、代码哈希与输入哈希匹配的归档。旧桥接版或原 T-REX archive 可以只读分析，但不能伪造 provenance 绕过恢复检查。修改输入或代码后应新建 archive，或另行实现有审核记录的迁移。
+恢复轮次依据归档中的正式轮次和控制器检查点。仅复评队列的会话标识只用于关联派发。已写入归档的派发标识和产物路径保留，便于按原日志追溯。
 
-在服务器保留配置、日志、mailbox、`codex_provenance_*.json`、`codex_outcome_*.json` 及全部 archive 产物。它们记录包来源/哈希、输入、预算、实际决策和退出原因。不要把未知模型、token 或未运行的后端记录成已验证结果。
+首次启动如果在写完运行记录前中断，`check` 会确认已有快照与原配置、实际输入一致，并检查目录里只有初始化文件。通过后用同一配置和 mailbox 重试 `start`；检查会报告输入变化或无法归属的归档文件。
+
+恢复会核对独立 skill 的归档来源、实际 campaign 配置、解析后的执行配置、靶标结构和约束。新归档保存靶标输入快照。旧归档需要保留原配置、解析后的执行配置和可读取的原始靶标文件。对于仅保存输入路径的旧归档，核对范围是现有文件，确认该路径在原运行时的内容需要保留的原始副本。缺少原始证据或执行配置不兼容时，需审查迁移或使用新归档。旧桥接版或原 T-REX archive 可以只读分析。
+
+在服务器保留配置、日志、mailbox、`codex_provenance_*.json`、`codex_outcome_*.json` 及全部 archive 产物。它们记录版本和来源、实际输入、预算、决策和退出原因。不要把未知模型、token 或未运行的后端记录成已验证结果。

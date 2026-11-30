@@ -9,7 +9,6 @@ the canonical score-conversion route before they can receive strict/SU credit.
 
 from __future__ import annotations
 
-import hashlib
 import importlib
 import importlib.metadata
 import inspect
@@ -85,14 +84,6 @@ class BackendAdapter:
             value = int(raw) if isinstance(raw, (int, float)) else default
             budget *= max(1, value)
         return budget
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def validate_backend_adapter(adapter: BackendAdapter) -> None:
@@ -300,7 +291,6 @@ def backend_extension_provenance() -> list[dict[str, Any]]:
             "family": family,
             "module": module.__name__ if module is not None else None,
             "source_path": str(source_path) if source_path else None,
-            "source_sha256": _sha256(source_path) if source_path and source_path.is_file() else None,
             "budget_formula": adapter.budget_formula,
             "budget_defaults": dict(adapter.budget_defaults),
             "eval_budget_cap": adapter.eval_budget_cap,

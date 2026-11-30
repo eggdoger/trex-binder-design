@@ -11,7 +11,7 @@ with this schema:
       "binder_chain": "B",  # input chain; prediction labels may differ
       "prediction_chains": {
         "binder_chain": "B", "target_chains": ["A"],
-        "sequence_sha256": {"A": "...", "B": "..."},
+        "sequences": {"A": ["GLY", "..."], "B": ["ALA", "..."]},
       },
       "metrics": {
         "i_pae": float,            # T-REX iPAE (already 0..1)

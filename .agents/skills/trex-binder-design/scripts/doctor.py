@@ -2,28 +2,24 @@
 """Read-only host and standalone skill inventory; never establishes GPU readiness.
 
 Run with --host-only or --skill-dir. Paths refer to this host. This helper never
-opens environment profiles, imports backend/runtime code, connects to another
+opens environment profiles, imports scientific backends, connects to another
 host, installs software, or executes a design job.
 """
 
 import argparse
 import datetime
 import json
-import hashlib
 import os
 from pathlib import Path
 import platform
-import re
 import shutil
 import subprocess
 import sys
 import threading
 
 
-EXPECTED_COMMIT = "bbecc1356556293f8a24ada8dc4483def59379e0"
 PROBE_TIMEOUT_SECONDS = 5
 MAX_PROBE_OUTPUT_BYTES = 4096
-MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 SCHEMA_VERSION = "2.0"
 
 
@@ -99,46 +95,16 @@ def disk_inventory(path):
 
 
 def inspect_bundle(skill_dir, report, note):
-    """Check declared files without executing code or needing a Git checkout."""
+    """Check declared files without importing backends or needing a Git checkout."""
     try:
-        manifest_path = skill_dir / "assets/runtime-manifest.json"
-        if (manifest_path.is_symlink() or manifest_path.parent.is_symlink() or not manifest_path.is_file()
-                or manifest_path.stat().st_size > MAX_MANIFEST_BYTES):
-            raise ValueError("missing or invalid bundle manifest")
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if not isinstance(manifest, dict) or manifest.get("schema_version") != "binder.runtime-bundle.v1":
-            raise ValueError("unsupported bundle manifest")
-        files = manifest.get("files")
-        if not isinstance(files, dict) or not files:
-            raise ValueError("empty bundle manifest")
-        for relative, expected in files.items():
-            relative_path = Path(relative)
-            if (relative_path.is_absolute() or not relative_path.parts
-                    or any(part in {"..", ".env"} for part in relative_path.parts)
-                    or not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected)):
-                raise ValueError("invalid bundle manifest entry: " + relative)
-            path = skill_dir / relative_path
-            if (any((skill_dir / parent).is_symlink() for parent in (relative_path, *relative_path.parents))
-                    or not path.resolve().is_relative_to(skill_dir.resolve()) or not path.is_file()):
-                raise ValueError("missing or escaping bundled file: " + relative)
-            if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-                raise ValueError("bundle hash mismatch: " + relative)
-        required = {"SKILL.md", "scripts/trex_skill.py", "scripts/binder_runtime/controller.py"}
-        if not required.issubset(files):
-            raise ValueError("manifest lacks required entrypoints")
-        # A stale deployment may leave executable modules from an older bundle.
-        # Hashing only declared files would incorrectly certify that deployment.
-        for path in (skill_dir / "scripts").rglob("*"):
-            if path.is_symlink():
-                raise ValueError("symlink in bundled execution files")
-            if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc":
-                if path.relative_to(skill_dir).as_posix() not in files:
-                    raise ValueError("undeclared bundled execution file: " + path.relative_to(skill_dir).as_posix())
-        report["bundle"].update(valid=True, upstream_commit=manifest.get("upstream_commit"),
-                                manifest_sha256=hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
-                                checked_files=len(files))
+        from trex_codex.bundle import inspect_bundle_files
+
+        bundle = inspect_bundle_files(skill_dir)
+        report["bundle"].update(valid=True, upstream_commit=bundle["upstream_commit"],
+                                skill_version=bundle["skill_version"],
+                                checked_files=bundle["file_count"])
         return True
-    except (OSError, ValueError, TypeError, RecursionError) as exc:
+    except (ImportError, OSError, ValueError, TypeError, RecursionError) as exc:
         note("invalid_bundle", str(exc), "error")
         return False
 
@@ -225,7 +191,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--skill-dir", type=normalized_path,
-                        help="Standalone skill directory on this host; verify its bundled file hashes")
+                        help="Standalone skill directory on this host; check required files and entry points")
     source.add_argument("--host-only", action="store_true",
                         help="Inventory this host without reading skill files")
     parser.add_argument("--role", choices=("workstation", "remote"), default="workstation")

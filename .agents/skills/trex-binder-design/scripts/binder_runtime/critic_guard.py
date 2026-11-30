@@ -7,7 +7,6 @@ and replayed dictionaries.
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass, field
 from typing import Any
 from .runtime_admission import (
@@ -189,9 +188,6 @@ def deterministic_critic(
     )
 
 
-_GUARD_PROMPT_HASH = hashlib.sha256(b"deterministic_critic_guard_v1").hexdigest()[:16]
-
-
 def critic_guard_record(*, tick_id: str, model: str, schema_version: str, out: CriticGuardOutput):
     """Build an LLMCallRecord (role='critic') for a deterministic guard call,
     so the guard is a drop-in for the LLM critic in the audit trail. No tokens,
@@ -204,7 +200,6 @@ def critic_guard_record(*, tick_id: str, model: str, schema_version: str, out: C
         role="critic",
         model="deterministic_guard",
         model_digest=None,
-        prompt_hash=_GUARD_PROMPT_HASH,
         schema_version=schema_version,
         latency_s=0.0,
         tokens_in=0,

@@ -848,7 +848,6 @@ class LLMCallRecord:
     role: Literal["planner", "supervisor", "critic"]
     model: str
     model_digest: str | None
-    prompt_hash: str
     schema_version: str
     latency_s: float
     # Null means usage was not exposed by the decision provider.

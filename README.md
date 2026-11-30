@@ -2,11 +2,11 @@
 
 在 macOS 或 Windows 的 Codex 中，用自然语言开展远程 binder design。skill 内置从 T-REX 改编的工作流程代码，由当前 Codex 规划与监督，通过 SSH 调用远程 Linux 服务器上的设计工具。
 
-当前发行版：**v0.3.10**。本地无需 Python、WSL、CUDA 或模型权重；输入、计算环境与完整结果默认保留在服务器。
+当前发行版为 **v0.3.14**。修复仅复评恢复时的轮次跳号，`analyze trace` 显示仅复评的队列和派发。个人电脑无需安装 Python、WSL、CUDA 或模型权重。输入、计算环境与完整结果默认保留在服务器。
 
 ## 安装到 Codex
 
-1. 下载 [v0.3.10 完整安装包](https://github.com/eggdoger/trex-binder-design/releases/download/v0.3.10/trex-binder-design-v0.3.10.zip)。
+1. 下载完整安装包。[v0.3.14 ZIP](dist/trex-binder-design-v0.3.14.zip)
 2. 解压后，将整个 `trex-binder-design` 目录放进准备使用它的项目的 `.agents/skills/`。
 3. 检查目录层级如下。不要只复制 `SKILL.md`，也不要多套一层同名目录。
 4. 在 Codex 中打开该项目，新建会话，输入下面的首次使用指令。
@@ -64,7 +64,7 @@
 
 - **当前 Codex 会话需要持续参与决策。** 关闭会话后不能保证继续自主运行。决策超时会停止新增调度并收尾已有任务；硬时限由服务器调度器保证。
 - **AF2 达标和后端原生筛选是两份结论。** BindCraft 原生 Rejected 的候选可以继续复评或导出，但会保留拒绝状态和已有原因；历史证据未保存的原因显示未知。计算筛选不能替代结合能力、亲和力或特异性的湿实验验证。
-- 停止、复评收尾、恢复和导出均可用自然语言提出；恢复要求原输入与运行代码一致，并先确认旧作业已结束。
+- 部署、预检、启动、恢复和取回按实际文件、配置、工具接口和归档来源检查。恢复先确认旧作业已结束，再核对原输入和执行配置。
 - 目前支持目标链和热点；禁结合面、实验几何、成药性过滤尚未实现，不能将这些约束当作已执行。
 
 详细说明：[上手指南](.agents/skills/trex-binder-design/references/getting-started.md) · [远程部署](.agents/skills/trex-binder-design/references/remote-environment.md) · [运行、停止与恢复](.agents/skills/trex-binder-design/references/campaign-workflow.md) · [结果与导出](.agents/skills/trex-binder-design/references/results.md) · [验证范围](docs/validation.md)。

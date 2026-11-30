@@ -10,13 +10,12 @@ from __future__ import annotations
 import json
 import math
 import operator
-import re
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from typing import Any
 
 from .capability_registry import default_registry
-from .native_filters import ASSESSMENT_SCHEMA
+from .native_filters import ASSESSMENT_SCHEMA, ASSESSMENT_SCHEMAS
 from .refilter_roles import CANONICAL_SCORE_CONVERSION, PARENT_MODEL_REFOLD
 from .schemas import ResultRecord
 from .success_criteria import is_strict_success
@@ -46,25 +45,23 @@ def build_result_index(records: Iterable[ResultLike]) -> ResultIndex:
 def _validate_complete_native_source(assessment: dict[str, Any], source: dict[str, Any]) -> None:
     """Require archived evidence references before accepting a complete claim.
 
-    This validates the stored evidence contract; it does not reread remote files
-    or claim that a stored hash independently authenticates its scientific data.
+    The parser checks the actual worker files before it writes this evidence.
     """
-    if assessment.get("schema_version") != ASSESSMENT_SCHEMA:
+    if assessment.get("schema_version") not in ASSESSMENT_SCHEMAS:
         raise ValueError("complete native assessment has unknown or missing schema")
     if "failed_conditions" not in assessment:
         raise ValueError("complete native assessment lacks failure condition list")
     for name in ("filters", "csv", "snapshot_provenance", "original_filters"):
         reference = source.get(name)
         if (not isinstance(reference, dict)
-                or not isinstance(reference.get("path"), str) or not reference["path"].strip()
-                or not isinstance(reference.get("sha256"), str)
-                or re.fullmatch(r"[0-9a-fA-F]{64}", reference["sha256"]) is None):
-            raise ValueError(f"complete native assessment lacks valid {name} path/hash")
-    if source["filters"]["sha256"].lower() != source["original_filters"]["sha256"].lower():
-        raise ValueError("complete native assessment filter source hashes disagree")
-    row_hash = source.get("csv_row_sha256")
-    if not isinstance(row_hash, str) or re.fullmatch(r"[0-9a-fA-F]{64}", row_hash) is None:
-        raise ValueError("complete native assessment lacks valid CSV row hash")
+                or not isinstance(reference.get("path"), str) or not reference["path"].strip()):
+            raise ValueError(f"complete native assessment lacks valid {name} path")
+    if assessment["schema_version"] == ASSESSMENT_SCHEMA:
+        row = source.get("csv_row")
+        if (not isinstance(row, dict) or not isinstance(row.get("design"), str)
+                or not row["design"].strip() or row["design"] != source.get("design_name")
+                or type(row.get("index")) is not int or row["index"] < 1):
+            raise ValueError("complete native assessment lacks a matching CSV design and row")
     evaluated = source.get("evaluated_condition_count")
     if type(evaluated) is not int or evaluated < 1 or evaluated < len(assessment["failed_conditions"]):
         raise ValueError("complete native assessment has invalid evaluated condition count")

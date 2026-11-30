@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ..archive import Archive
-from ..analysis import CODEX_PROVENANCE_SCHEMA, codex_outcome_summaries, provenance_paths, current_result_summary
+from ..analysis import CODEX_PROVENANCE_SCHEMAS, codex_outcome_summaries, provenance_paths, current_result_summary
 from ..dispatch_outcomes import count_dispatch_outcomes
 from ..execution.progress_checkpoint import read_runtime_metrics
 from ..execution.evaluation_only import read_state as read_evaluation_only_state
@@ -103,7 +103,7 @@ def _latest_resolved_input(
         "name": campaign.get("name"),
         "target": target.get("name"),
         "target_id": target.get("target_id"),
-        "source_sha256": campaign.get("source_sha256"),
+        "input_path": campaign.get("source_path"),
         "max_wall_hours": run.get("max_wall_hours"),
         "worker_gpus": run.get("worker_gpus"),
         "enabled_families": run.get("enabled_families"),
@@ -155,12 +155,12 @@ def _provenance_input_summary(root: Path) -> tuple[dict[str, Any] | None, str | 
     if not isinstance(payload, dict):
         return None, f"{path.name}: provenance input must be a JSON object"
     if path.name.startswith("codex_provenance_"):
-        if payload.get("schema_version") != CODEX_PROVENANCE_SCHEMA:
+        if payload.get("schema_version") not in CODEX_PROVENANCE_SCHEMAS:
             return None, f"{path.name}: unsupported standalone provenance schema"
         inputs = payload.get("inputs") if isinstance(payload.get("inputs"), dict) else {}
         return {
             "name": None, "target": None, "target_id": None,
-            "source_sha256": inputs.get("campaign_sha256"),
+            "input_path": inputs.get("input_path"),
             "max_wall_hours": payload.get("max_wall_hours"),
             "worker_gpus": payload.get("worker_gpus"), "enabled_families": None,
         }, None
@@ -173,7 +173,7 @@ def _provenance_input_summary(root: Path) -> tuple[dict[str, Any] | None, str | 
         "name": runtime.get("slurm_job_name"),
         "target": target.get("name"),
         "target_id": target.get("target_id"),
-        "source_sha256": None,
+        "input_path": None,
         "max_wall_hours": controller.get("max_wall_h"),
         "worker_gpus": controller.get("worker_gpus"),
         "enabled_families": controller.get("enabled_families"),

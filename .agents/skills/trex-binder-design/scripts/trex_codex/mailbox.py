@@ -15,19 +15,19 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
-import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 import time
 from typing import Any
 import uuid
 
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 DEFAULT_DECISION_TIMEOUT_SECONDS = 900.0
 MAX_DECISION_TIMEOUT_SECONDS = 3600.0
 WAIT_SERVICE_INTERVAL_SECONDS = 1.0
@@ -35,7 +35,7 @@ MAX_REQUEST_BYTES = 4 * 1024 * 1024
 MAX_RESPONSE_BYTES = 1024 * 1024
 _ID = re.compile(r"[0-9a-f]{32}\Z")
 _STATES = {"waiting", "accepted", "consumed", "cancelled", "expired"}
-_BINDINGS = ("version", "request_id", "session_id", "role", "prompt_hash")
+_BINDINGS = ("version", "request_id", "session_id", "role")
 
 
 from binder_runtime.decisions import DecisionAborted, DecisionResponse, EvaluationOnlyRequested
@@ -145,18 +145,9 @@ def _utc(timestamp: float) -> str:
     return datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
 
 
-def _prompt_content(request: dict[str, Any]) -> dict[str, Any]:
-    return {key: request[key] for key in
-            ("role", "system", "messages", "max_tokens", "temperature")}
-
-
-def _hash(value: Any, limit: int = MAX_REQUEST_BYTES) -> str:
-    return hashlib.sha256(_json_bytes(value, limit)).hexdigest()
-
-
 def _load_request(path: Path, request_id: str) -> dict[str, Any]:
     request = _read_json(path, MAX_REQUEST_BYTES)
-    if type(request.get("version")) is not int or request["version"] != PROTOCOL_VERSION:
+    if type(request.get("version")) is not int or request["version"] not in (1, PROTOCOL_VERSION):
         raise ValueError("unsupported mailbox protocol version")
     if request.get("request_id") != request_id:
         raise ValueError("request ID mismatch")
@@ -165,15 +156,28 @@ def _load_request(path: Path, request_id: str) -> dict[str, Any]:
     if request.get("role") not in {"planner", "supervisor"}:
         raise ValueError("unsupported decision role")
     try:
-        if request.get("prompt_hash") != _hash(_prompt_content(request)):
-            raise ValueError("request prompt hash mismatch")
+        messages = request["messages"]
+        temperature = request["temperature"]
+        if (not isinstance(request["system"], str) or not isinstance(messages, list)
+                or not all(isinstance(message, dict) for message in messages)
+                or type(request["max_tokens"]) is not int or request["max_tokens"] <= 0
+                or (temperature is not None and
+                    (type(temperature) not in (int, float) or not math.isfinite(temperature)))):
+            raise ValueError("invalid mailbox prompt fields")
         created = request["created_unix"]
         deadline = request["deadline_unix"]
+        try:
+            created_at = datetime.fromisoformat(request["created_at"])
+            deadline_at = datetime.fromisoformat(request["deadline_at"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("invalid request deadline") from exc
         if (isinstance(created, bool) or isinstance(deadline, bool) or
                 not math.isfinite(created) or not math.isfinite(deadline) or
-                deadline <= created):
+                deadline <= created
+                or created_at != datetime.fromtimestamp(created, timezone.utc)
+                or deadline_at != datetime.fromtimestamp(deadline, timezone.utc)):
             raise ValueError("invalid request deadline")
-    except (KeyError, TypeError) as exc:
+    except (KeyError, TypeError, OverflowError, OSError) as exc:
         raise ValueError("incomplete mailbox request") from exc
     return request
 
@@ -202,12 +206,46 @@ def _expire_if_due(path: Path, request: dict[str, Any],
     return state
 
 
+def _published_response(path: Path, request: dict[str, Any],
+                        state: dict[str, Any]) -> bytes | None:
+    """Read the actual response under the request lock, even if status lags it."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        if state["status"] == "waiting":
+            return None
+        raise
+    if not stat.S_ISREG(mode):
+        raise ValueError("response is not a regular mailbox file")
+    response = _read_json(path, MAX_RESPONSE_BYTES)
+    if (type(response.get("version")) is not int or
+            any(response.get(key) != request[key] for key in _BINDINGS)):
+        raise ValueError("response binding mismatch")
+    payload = response.get("payload")
+    submitted = response.get("submitted_unix")
+    if (not isinstance(payload, dict)
+            or type(submitted) not in (int, float)
+            or not request["created_unix"] <= submitted < request["deadline_unix"]):
+        raise ValueError("invalid response payload/deadline")
+    return _json_bytes(payload, MAX_RESPONSE_BYTES)
+
+
+def _accept_pending_response(path: Path, request: dict[str, Any],
+                             state: dict[str, Any]) -> dict[str, Any]:
+    state = _expire_if_due(path, request, state)
+    if state["status"] == "waiting":
+        state = _write_status(path, request, "accepted")
+    return state
+
+
 def read_request(root: str | Path, request_id: str) -> dict[str, Any]:
     """Read one verified request, including its current lifecycle status."""
-    request_path, _, state_path, lock_path = _paths(_root(root), request_id)
+    request_path, response_path, state_path, lock_path = _paths(_root(root), request_id)
     with _locked(lock_path):
         request = _load_request(request_path, request_id)
         state = _expire_if_due(state_path, request, _status(state_path, request))
+        if state["status"] == "waiting" and _published_response(response_path, request, state) is not None:
+            state = _accept_pending_response(state_path, request, state)
         return {**request, **state}
 
 
@@ -232,21 +270,31 @@ def list_requests(root: str | Path) -> list[dict[str, Any]]:
 
 def submit_response(root: str | Path, request_id: str,
                     payload: dict[str, Any]) -> dict[str, Any]:
-    """Submit a decision object once; upstream applies its scientific schema checks."""
+    """Submit one immutable decision or confirm an identical prior submission."""
     if not isinstance(payload, dict):
         raise ValueError("decision payload must be a JSON object")
-    _json_bytes(payload, MAX_RESPONSE_BYTES - 4096)
+    encoded_payload = _json_bytes(payload, MAX_RESPONSE_BYTES - 4096)
     request_path, response_path, state_path, lock_path = _paths(_root(root), request_id)
     with _locked(lock_path):
         request = _load_request(request_path, request_id)
         state = _expire_if_due(state_path, request, _status(state_path, request))
-        if state["status"] != "waiting":
+        if state["status"] in {"cancelled", "expired"}:
             raise ValueError(f"request is {state['status']}; response rejected")
-        response = {key: request[key] for key in _BINDINGS}
-        response.update(payload=payload, response_hash=_hash(payload, MAX_RESPONSE_BYTES),
-                        submitted_at=_utc(time.time()), submitted_unix=time.time())
-        _atomic_json(response_path, response, limit=MAX_RESPONSE_BYTES)
-        return _write_status(state_path, request, "accepted")
+        published = _published_response(response_path, request, state)
+        if published is None:
+            submitted = time.time()
+            if submitted >= request["deadline_unix"]:
+                _write_status(state_path, request, "expired", "decision deadline elapsed")
+                raise ValueError("request is expired; response rejected")
+            response = {key: request[key] for key in _BINDINGS}
+            response.update(payload=payload, submitted_at=_utc(submitted), submitted_unix=submitted)
+            _atomic_json(response_path, response, limit=MAX_RESPONSE_BYTES)
+        elif published != encoded_payload:
+            raise ValueError("a different response already exists for this request")
+        state = _accept_pending_response(state_path, request, state)
+        if state["status"] == "expired":
+            raise ValueError("request is expired; response rejected")
+        return state
 
 
 def cancel_request(root: str | Path, request_id: str) -> dict[str, Any]:
@@ -406,7 +454,6 @@ class Mailbox:
                        messages=messages, max_tokens=max_tokens, temperature=temperature,
                        created_at=_utc(now), created_unix=now,
                        deadline_at=_utc(now + remaining), deadline_unix=now + remaining)
-        request["prompt_hash"] = _hash(_prompt_content(request))
         request_path, response_path, state_path, lock_path = _paths(self.root, request_id)
         with _locked(lock_path, deadline):
             _atomic_json(request_path, request)
@@ -419,8 +466,7 @@ class Mailbox:
                 # A stalled client holding this lock must not suspend worker
                 # supervision or stop handling for the whole decision window.
                 with _locked(lock_path, min(deadline, time.monotonic() + 0.05)):
-                    # Recheck immutable request bytes to reject altered prompt/hash
-                    # pairs even when both were rewritten by an external process.
+                    # Compare the published request with the original held by this session.
                     actual = _load_request(request_path, request_id)
                     if actual != request:
                         _write_status(state_path, request, "cancelled", "request changed after publication")
@@ -432,24 +478,18 @@ class Mailbox:
                     state = _expire_if_due(state_path, request, state)
                     if state["status"] in {"cancelled", "expired", "consumed"}:
                         raise DecisionAborted(state["status"], request_id)
-                    if state["status"] == "accepted":
-                        response = _read_json(response_path, MAX_RESPONSE_BYTES)
-                        if (type(response.get("version")) is not int or
-                                any(response.get(key) != request[key] for key in _BINDINGS)):
-                            _write_status(state_path, request, "cancelled", "response binding mismatch")
-                            raise DecisionAborted("response binding mismatch", request_id)
-                        payload = response.get("payload")
-                        submitted = response.get("submitted_unix")
-                        if (not isinstance(payload, dict) or response.get("response_hash") != _hash(payload)
-                                or not isinstance(submitted, (int, float)) or isinstance(submitted, bool)
-                                or not math.isfinite(submitted) or submitted < request["created_unix"]
-                                or submitted >= request["deadline_unix"]):
-                            _write_status(state_path, request, "cancelled", "invalid response integrity/deadline")
-                            raise DecisionAborted("invalid response integrity/deadline", request_id)
-                        # Import only the inert response dataclass, never an SDK/client.
-                        answer = DecisionResponse(text=_json_bytes(payload, MAX_RESPONSE_BYTES).decode("utf-8"),
-                                             model="codex-external", stop_reason="end_turn", usage={})
+                    try:
+                        payload = _published_response(response_path, request, state)
+                    except (OSError, ValueError) as exc:
+                        _write_status(state_path, request, "cancelled", str(exc))
+                        raise DecisionAborted(str(exc), request_id) from exc
+                    if payload is not None:
                         self._check_control(request_id)
+                        if time.monotonic() >= deadline or time.time() >= request["deadline_unix"]:
+                            _write_status(state_path, request, "expired", "decision deadline elapsed")
+                            raise DecisionAborted("expired", request_id)
+                        answer = DecisionResponse(text=payload.decode("utf-8"), model="codex-external",
+                                                  stop_reason="end_turn", usage={})
                         _write_status(state_path, request, "consumed")
                         return answer
             except _LockWaitExpired:

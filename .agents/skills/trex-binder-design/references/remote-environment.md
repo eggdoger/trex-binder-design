@@ -23,7 +23,7 @@ Windows 本地解压优先使用短项目路径。PowerShell 5.1 的 `Expand-Arc
 "$ENV_DIR/bin/python" "$SKILL_DIR/scripts/doctor.py" --skill-dir "$SKILL_DIR" --role remote
 ```
 
-运行依赖是 Biopython 和 PyYAML；NumPy 由 Biopython 引入。不安装 `trex`，不需要 Qwen、vLLM 或 LLM API。`assets/runtime-manifest.json` 记录来源 commit 和文件哈希，启动时校验执行包。部署后不要就地修改已运行 campaign 的 bundle；代码更新应重新验证并建立新任务或显式迁移。
+运行依赖是 Biopython 和 PyYAML。NumPy 由 Biopython 引入。不安装 `trex`，不需要 Qwen、vLLM 或 LLM API。`assets/runtime-manifest.json` 记录技能版本、上游来源和交付文件清单。`doctor --skill-dir` 检查清单项和实际文件，`check` 与 `start` 还会检查输入、配置、后端和恢复条件。预检在配置的后端解释器中执行有时限的 CPU 导入，检查必要依赖能否加载。新版本部署到独立目录，运行中的任务继续使用原目录。
 
 若 Biopython/PyYAML 已命中缓存，安装仍停在 NumPy 下载，保留 pip 日志和进程退出码，检查下载是否有进展及该下载源的连接情况。持续无进展时结束这次安装并定位原因，再作有限重试；同一原因再次失败就报告阻塞与日志位置，不反复启动无日志的安装或把未退出的进程当作安装完成。
 
@@ -56,11 +56,11 @@ doctor 不读 `.env`、不导入运行代码、不下载或安装。登录节点
 | ProteinMPNN | 后端 Python 执行其脚本 | ProteinMPNN 目录、脚本、权重 |
 | Foldseek/MMseqs | 服务器上的二进制 | 实际可执行文件，用于结构/序列聚类 |
 
-兼容性检查所用后端 revision 和权重清单在 `scripts/binder_runtime/data/config/reproducibility/`。其中资产清单可能保留上游历史安装文本，只用于核对资产和版本；部署遵循本说明，不执行旧的 T-REX/Qwen 安装或提交流程。新装按各后端自身安装文档与这些版本约束配置；此 skill 不包含一键下载全部权重的安装器。不能拿“目录存在”当作后端可运行，不能跳过 revision/权重检查来声称验收成功。
+后端来源与资产清单保存在 `scripts/binder_runtime/data/config/reproducibility/`。源码提交标识用于记录来源。兼容性以实际源码、登记的改动、资产、可执行文件及工具报告的版本为依据。资产清单可能保留上游历史安装文本，部署使用本说明和相应后端的安装文档。skill 需要服务器提供后端和权重。
 
-Complexa 的登记安装流程会修正 `pyproject.toml` 依赖元数据；检查只接受 `complexa_environment.json` 中精确哈希对应的补丁，其他受版本控制的修改仍会失败。安装 CUDA 依赖前核对计算节点的实际驱动；若原锁不兼容，应在隔离环境中解析兼容依赖、保存派生锁与差异，并重新验证推理，不能把它报告成原锁环境。
+Complexa 的登记安装流程会修正 `pyproject.toml` 的依赖元数据。检查直接核对实际源码与登记补丁的依赖配置，并记录来源。安装 CUDA 依赖前核对计算节点的实际驱动。若原锁不兼容，应在隔离环境中解析兼容依赖、保存派生锁与差异，并重新验证推理。
 
-依赖版本一致和 `pip check` 通过仍不能证明二进制可加载。旧系统可能无法加载要求更高 glibc 的 PyG wheel；先在实际后端环境检查导入，再在 allocation 内验证 PyTorch、JAX 和扩展的 GPU 运算。同版本源码重编译时保留源码版本、编译器、CUDA 架构、wheel 哈希与派生环境记录；只验证过一种 GPU 架构的构建不能视为适用于所有 GPU。
+依赖版本一致和 `pip check` 通过后，还需验证二进制能否加载。旧系统可能无法加载要求更高 glibc 的 PyG wheel。先在实际后端环境检查导入，再在 allocation 内验证 PyTorch、JAX 和扩展的 GPU 运算。同版本源码重编译时保留源码版本、编译器、CUDA 架构、wheel 文件和派生环境记录。构建的验收范围以实际验证的 GPU 架构为准。
 
 BindCraft 默认保存轨迹动画，需要后端环境中的 Matplotlib 与可用的 H.264 视频编码器。启用动画时，`check` 会在实际后端环境做小型 CPU 编码检查；失败时按报告核对 writer 配置、ffmpeg 路径及共享库，不能凭 `ffmpeg --version` 成功就继续。优先在本次隔离环境修复，不修改实验室共享安装。
 
@@ -83,9 +83,9 @@ BindCraft 默认保存轨迹动画，需要后端环境中的 Matplotlib 与可�
 | 发现 | 后续动作 | 完成标准 |
 | --- | --- | --- |
 | 登录和 Slurm 正常，登录节点看不到 GPU | 记录调度入口、可见 GPU 分区和账户；在准备试跑时确定 allocation | 能区分登录节点清点与计算节点上的 GPU 验收 |
-| 默认 Python 3.10，尚无控制器环境 | 先检查已知 conda/module 中的解释器，再选用已核实的 Python 3.12 创建独立控制器环境；部署完整 bundle 并安装其 requirements，保留原后端环境 | 解释器和依赖明确，`doctor --skill-dir` 哈希检查通过 |
-| 已有 BindCraft，但 revision 不匹配 | 按包内版本清单与补丁准备独立兼容 checkout；逐项核对可复用环境 | 源码、补丁和依赖满足检查，不修改现有共享安装来碰碰运气 |
-| 权重目录存在，但未核实内容 | 对照清单检查文件和大小，再验证要求的哈希；只补齐缺失或不匹配的资产 | 必需资产全部匹配；不能用文件夹名代替完整性验证 |
+| 默认 Python 3.10，尚无控制器环境 | 检查已知 conda/module 中的解释器，再用 Python 3.12 创建独立控制器环境。部署完整 bundle 并安装其 requirements，保留原后端环境 | 解释器和依赖明确，`doctor --skill-dir` 通过目录和文件检查 |
+| 已有 BindCraft，但源码、依赖或补丁不兼容 | 参考包内来源和补丁准备独立兼容 checkout，逐项核对可复用环境 | 确认实际源码、工具和依赖可用，保留共享安装 |
+| 权重目录存在，但未核实内容 | 对照清单检查可读性、文件类型和登记大小，核对适用的后端加载条件。补齐缺失或不兼容的资产 | 报告必需资产通过的实际检查和待验证项 |
 | 部分后端尚未安装 | 依据实际设计需求选择最小流程，只补齐它的依赖 | 已选流程通过配置检查；未启用后端不被报告成可用 |
 
 已有 BindCraft 时可优先准备 **BindCraft → 独立 AF2 复评 → 聚类**。初始化时明确选择 `--families bindcraft`，复评路线会自动纳入有效配置。仍须配置 AF2 的 Python、指定 ColabDesign 源树与参数，以及符合版本要求的 Foldseek/MMseqs2；这些是当前最小流程的必需部分。此时无需启用 BoltzGen、Complexa 生成或外部 ProteinMPNN 重设计，也无需下载它们的生成权重。

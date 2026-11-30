@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import tempfile
 import json
 import re
@@ -35,10 +34,12 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .archive import Archive
-from .analysis import validate_archive
+from .analysis import CODEX_PROVENANCE_SCHEMAS, _linked_artifact, _metadata, validate_archive
+from .campaign.models import RESOLVED_SCHEMA_VERSION
 from .output_identity import prepare_archive_results
 from .foldseek_clusterer import apply_clusters_to_bins, cluster_archive_pdbs
 from .panel import _has_structure_artifact, production_bins, production_quality
+from .provenance import PROVENANCE_SCHEMA
 from .result_qualification import assess_result_qualification, build_result_index
 from .schemas import ResultRecord
 from .sequence_clusterer import (
@@ -50,9 +51,10 @@ from .success_criteria import STRICT_SUCCESS, is_strict_success
 # Strict axes carried into the manifest for operator review (order = report order).
 _STRICT_AXES = tuple(STRICT_SUCCESS.keys())
 _DIAGNOSTIC_AXES = ("ipTM", "min_ipae", "avg_ipsae", "interface_contact_density")
-BEST_N_MANIFEST_SCHEMA_VERSION = "binder_runtime.best-n-manifest.v2"
-BEST_N_OUTPUT_SCHEMA_VERSION = "binder_runtime.best-n-export.v2"
+BEST_N_MANIFEST_SCHEMA_VERSION = "binder_runtime.best-n-manifest.v3"
+BEST_N_OUTPUT_SCHEMA_VERSION = "binder_runtime.best-n-export.v3"
 _OUTPUT_ENTRY_NAMES = frozenset({"manifest.json", "manifest.csv", "pdbs"})
+_CLUSTERING_TOOLS = ("foldseek_binary", "mmseqs_binary")
 _MANIFEST_FIELD_ORDER = (
     "rank",
     "result_id",
@@ -80,16 +82,64 @@ _MANIFEST_FIELD_ORDER = (
     "output_chain_identity",
     "src_pdb",
     "dst_pdb",
-    "structure_sha256",
+    "structure_bytes",
 )
 
 
-def _structure_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
+def _matching_files(source: Path, destination: Path) -> bool:
+    with source.open("rb") as original, destination.open("rb") as copied:
+        for block in iter(lambda: original.read(1 << 20), b""):
+            if block != copied.read(len(block)):
+                return False
+        return copied.read(1) == b""
+
+
+def _configured_clustering_tools(root: Path, target_id: str, provenance_files: list[str]) -> dict[str, str]:
+    """Inherit executables from the campaign's linked, local resolved snapshots."""
+    root = root.resolve()
+    saved_tools: dict[str, set[str]] = {name: set() for name in _CLUSTERING_TOOLS}
+    resolved_names = set()
+    for name in provenance_files:
+        try:
+            provenance = _metadata(root / name)
+            schema = provenance.get("schema_version")
+            if schema in CODEX_PROVENANCE_SCHEMAS:
+                resolved = provenance["inputs"]["resolved_path"]
+            elif schema == PROVENANCE_SCHEMA:
+                resolved = provenance["campaign"]["resolved_artifact"]
+            else:
+                continue
+            if isinstance(resolved, str) and Path(resolved).name:
+                resolved_names.add(Path(resolved).name)
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            continue
+
+    for name in resolved_names:
+        try:
+            saved = _linked_artifact(root, name, "json")
+            # A copied archive remains readable, but its old host paths do
+            # not become default commands on the current host.
+            if (saved.get("schema_version") not in {RESOLVED_SCHEMA_VERSION, "trex.resolved-campaign.v1"}
+                    or saved["run"]["archive_root"] != str(root)
+                    or saved["target"]["target_id"] != target_id):
+                continue
+            backends = saved.get("backends")
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            continue
+        if not isinstance(backends, dict):
+            continue
+        for key in _CLUSTERING_TOOLS:
+            tool = backends.get(key)
+            if not isinstance(tool, str) or not Path(tool).is_absolute():
+                continue
+            # Do not run executables supplied as part of the archived data.
+            path = Path(tool)
+            try:
+                if not path.is_relative_to(root) and not path.resolve().is_relative_to(root):
+                    saved_tools[key].add(tool)
+            except (OSError, ValueError, RuntimeError):
+                continue
+    return {key: next(iter(paths)) for key, paths in saved_tools.items() if len(paths) == 1}
 
 
 def _filename_component(value: str) -> str:
@@ -139,7 +189,8 @@ def _validate_output_directory(out_dir: Path, *, overwrite: bool) -> Path:
             prior = json.loads(manifest.read_text(encoding="utf-8"))
             if (not isinstance(prior, dict)
                     or prior.get("schema_version") not in {
-                        "binder_runtime.best-n-manifest.v1", BEST_N_MANIFEST_SCHEMA_VERSION,
+                        "binder_runtime.best-n-manifest.v1", "binder_runtime.best-n-manifest.v2",
+                        BEST_N_MANIFEST_SCHEMA_VERSION,
                     }
                     or not isinstance(prior.get("designs"), list)):
                 raise ValueError("unrecognized export manifest")
@@ -162,27 +213,33 @@ def _validate_output_directory(out_dir: Path, *, overwrite: bool) -> Path:
 
 
 @contextmanager
-def _atomic_export_directory(destination: Path) -> Iterator[Path]:
+def _atomic_export_directory(destination: Path, *, overwrite: bool) -> Iterator[Path]:
     """Yield a staging root and publish it only after every write succeeds."""
     staging = Path(
         tempfile.mkdtemp(prefix=f".{destination.name}.tmp-", dir=destination.parent)
     )
-    backup: Path | None = None
     try:
         yield staging
-        if destination.exists():
-            backup = destination.with_name(
-                f".{destination.name}.previous-{uuid.uuid4().hex}"
-            )
-            destination.rename(backup)
-        try:
+        _validate_output_directory(destination, overwrite=overwrite)
+        if not overwrite or not destination.exists():
             staging.rename(destination)
-        except OSError:
-            if backup is not None and backup.exists():
-                backup.rename(destination)
+            return
+
+        backup = destination.with_name(f".{destination.name}.previous-{uuid.uuid4().hex}")
+        try:
+            destination.rename(backup)
+            # Inspect the directory actually moved, including any files added
+            # after the last check on the destination path.
+            _validate_output_directory(backup, overwrite=True)
+            staging.rename(destination)
+        except BaseException as exc:
+            if backup.exists() or backup.is_symlink():
+                try:
+                    backup.rename(destination)
+                except OSError:
+                    raise ValueError(f"output directory changed; previous files are at {backup}") from exc
             raise
-        if backup is not None:
-            shutil.rmtree(backup)
+        shutil.rmtree(backup)
     finally:
         if staging.exists():
             shutil.rmtree(staging)
@@ -204,9 +261,15 @@ def _write_export_artifacts(
         for row in rows:
             source = row["src_pdb"]
             if source:
+                structure = Path(source)
                 destination = staging_pdb_dir / Path(row["dst_pdb"]).name
-                shutil.copy2(source, destination)
-                if _structure_sha256(destination) != row["structure_sha256"]:
+                before = structure.stat()
+                shutil.copy2(structure, destination)
+                same_bytes = _matching_files(structure, destination)
+                after = structure.stat()
+                if (not same_bytes or after.st_size != row["structure_bytes"]
+                        or (before.st_ino, before.st_mtime_ns, before.st_ctime_ns)
+                        != (after.st_ino, after.st_mtime_ns, after.st_ctime_ns)):
                     raise ValueError(f"structure changed during export: {source}")
     with (staging_dir / "manifest.csv").open(
         "w", encoding="utf-8", newline=""
@@ -245,8 +308,8 @@ def export_best_n(
     out_dir: Path,
     copy_pdbs: bool = True,
     annotate_dedup: bool = True,
-    foldseek_binary: str = "foldseek",
-    mmseqs_binary: str = "mmseqs",
+    foldseek_binary: str | None = None,
+    mmseqs_binary: str | None = None,
     require_structure_artifact: bool = True,
     su_tm_score: float = 0.60,
     sequence_identity: float = 0.90,
@@ -312,6 +375,14 @@ def export_best_n(
     # objective's SU and the diversity panel use). Pure annotation — does not
     # change ranking or which designs are exported.
     if annotate_dedup and strict:
+        if foldseek_binary is None or mmseqs_binary is None:
+            configured = _configured_clustering_tools(archive.root, target_id, validation["provenance_files"])
+            if foldseek_binary is None:
+                foldseek_binary = configured.get("foldseek_binary", "foldseek")
+            if mmseqs_binary is None:
+                mmseqs_binary = configured.get("mmseqs_binary", "mmseqs")
+        diagnostics["foldseek_binary"] = foldseek_binary
+        diagnostics["mmseqs_binary"] = mmseqs_binary
         strict_rids = {r.result_id for r in strict}
         struct = cluster_archive_pdbs(
             results,
@@ -372,7 +443,7 @@ def export_best_n(
             "output_chain_identity": rec.bins.get("output_chain_identity", "legacy_unverified"),
             "src_pdb": src,
             "dst_pdb": str(dst) if (copy_pdbs and src) else "",
-            "structure_sha256": _structure_sha256(Path(src)) if src else "",
+            "structure_bytes": Path(src).stat().st_size if src else None,
         }
         for axis in _STRICT_AXES:
             row[axis] = rec.metrics.get(axis)
@@ -433,7 +504,7 @@ def export_best_n(
     )
 
     # Publish only after every structure and manifest has been written.
-    with _atomic_export_directory(out_dir) as staging_dir:
+    with _atomic_export_directory(out_dir, overwrite=overwrite) as staging_dir:
         _write_export_artifacts(
             staging_dir=staging_dir,
             archive_root=archive.root.resolve(),
@@ -464,8 +535,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--no-dedup", action="store_true", help="skip foldseek/mmseqs bin annotation"
     )
-    p.add_argument("--foldseek-binary", default="foldseek")
-    p.add_argument("--mmseqs-binary", default="mmseqs")
+    p.add_argument("--foldseek-binary", help="override the campaign Foldseek path or PATH lookup")
+    p.add_argument("--mmseqs-binary", help="override the campaign MMseqs2 path or PATH lookup")
     p.add_argument("--su-tm-score", type=float, default=0.60)
     p.add_argument("--sequence-identity", type=float, default=0.90)
     p.add_argument("--sequence-coverage", type=float, default=0.80)

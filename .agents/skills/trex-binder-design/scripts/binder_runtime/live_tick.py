@@ -6,7 +6,6 @@ separately by the controller.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import time
@@ -259,7 +258,6 @@ def _llm_call_record(
     *,
     tick_id: str,
     cfg_model: str,
-    prompt_text: str,
     raw_text: str,
     valid: bool,
     fail_reason: str | None,
@@ -270,8 +268,6 @@ def _llm_call_record(
     usage: dict,
     prompt_audit: dict[str, Any] | None = None,
 ) -> LLMCallRecord:
-    # Hash the sent system and user prompts for reproducibility.
-    prompt_hash = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()[:16]
     # External Codex does not expose per-decision token usage. Missing values
     # remain null; deterministic guards may still record a known zero.
     def token_count(primary: str, alternate: str) -> int | None:
@@ -285,7 +281,6 @@ def _llm_call_record(
         role=role,  # type: ignore[arg-type]
         model=cfg_model,
         model_digest=model_digest_from_env(),
-        prompt_hash=prompt_hash,
         schema_version=SCHEMA_VERSION,
         latency_s=round(latency_s, 3),
         tokens_in=tokens_in,

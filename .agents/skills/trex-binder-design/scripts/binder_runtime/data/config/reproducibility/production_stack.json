@@ -18,7 +18,7 @@
         "community_models/colabdesign": "844c76c09355e094a29a34c16fead3f63dea3819",
         "community_models/ProteinMPNN": "6825955f4c3dec0ada2dd0f1a969f61515bd24d2"
       },
-      "public_install_note": "The public generation commit contains byte-identical tracked ColabDesign and ProteinMPNN source trees. Check those tree IDs and reject tracked changes when using this equivalent checkout; checkpoint contents remain separately verified."
+      "public_install_note": "The public generation commit includes the matching ColabDesign and ProteinMPNN code. Inspect the entrypoints selected by dispatch and check the actual checkout for source changes. Checkpoint names, file types, readability and declared sizes are checked separately."
     },
     "bindcraft": {
       "repository": "https://github.com/martinpacesa/BindCraft",
@@ -59,8 +59,8 @@
     }
   },
   "notes": [
-    "Derived from the upstream production stack; retains scientific backend and asset compatibility requirements.",
+    "Derived from the upstream production stack. Git commit and tool version labels record the reference environment. Preflight checks the installed source, tool commands, configuration and assets.",
     "Controller and decision provider are supplied by the standalone skill; original Qwen and serving environment sections are omitted.",
-    "Execution records contain the bundle hash, target hashes, backend verification checks and runtime versions in codex_provenance_<session>.json."
+    "Execution records contain the bundle version, input references, backend preflight checks and runtime versions in codex_provenance_<session>.json."
   ]
 }

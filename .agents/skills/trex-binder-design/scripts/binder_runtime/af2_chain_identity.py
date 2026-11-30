@@ -6,7 +6,6 @@ only inspects existing structures; it does not run a predictor.
 """
 from __future__ import annotations
 
-import hashlib
 from collections import Counter
 from functools import lru_cache
 from pathlib import Path
@@ -53,31 +52,28 @@ def _read_chain_residues(path_text: str, size: int, mtime_ns: int) -> dict[str, 
     return {chain: tuple(residues) for chain, residues in chains.items()}
 
 
-def _sequence_hash(residues: tuple[str, ...]) -> str:
-    return hashlib.sha256(" ".join(residues).encode()).hexdigest()
-
-
-def validate_prediction_chains(mapping: Any, predicted_pdb: Path) -> dict[str, Any]:
-    """Validate a saved identity map against the predicted structure itself."""
+def validate_chain_map(mapping: Any, residues: dict[str, tuple[str, ...]]) -> dict[str, Any]:
+    """Validate saved chain roles and actual residue sequences."""
     if not isinstance(mapping, dict):
         raise ChainIdentityError("Missing prediction chain map")
     binder = mapping.get("binder_chain")
     targets = mapping.get("target_chains")
-    hashes = mapping.get("sequence_sha256")
     if (
         not isinstance(binder, str) or not binder
         or not isinstance(targets, list) or not targets
         or not all(isinstance(chain, str) and chain for chain in targets)
         or binder in targets or len(set(targets)) != len(targets)
-        or not isinstance(hashes, dict)
     ):
         raise ChainIdentityError("Invalid prediction chain map")
-    sequences = _chain_residues(predicted_pdb)
-    if set(sequences) != {binder, *targets} or hashes != {
-        chain: _sequence_hash(sequence) for chain, sequence in sequences.items()
-    }:
-        raise ChainIdentityError("Prediction chains differ from the verified identity map")
+    if (set(residues) != {binder, *targets}
+            or mapping.get("sequences") != {chain: list(sequence) for chain, sequence in residues.items()}):
+        raise ChainIdentityError("Structure chains differ from the verified residue sequences")
     return mapping
+
+
+def validate_prediction_chains(mapping: Any, predicted_pdb: Path) -> dict[str, Any]:
+    """Validate a saved identity map against the predicted structure itself."""
+    return validate_chain_map(mapping, _chain_residues(predicted_pdb))
 
 
 def resolve_prediction_chains(
@@ -94,8 +90,12 @@ def resolve_prediction_chains(
     exactly one sequence match; an ambiguous or incomplete match is rejected.
     Relative input paths are interpreted relative to the report directory.
     """
+    saved = report.get("prediction_chains")
     if "prediction_chains" in report:
-        return validate_prediction_chains(report["prediction_chains"], predicted_pdb)
+        if not isinstance(saved, dict):
+            raise ChainIdentityError("Invalid prediction chain map")
+        if "sequences" in saved:
+            return validate_prediction_chains(saved, predicted_pdb)
     source = str(report.get("input_pdb") or "")
     if not source:
         raise ChainIdentityError("AF2 report has no input structure")
@@ -119,10 +119,14 @@ def resolve_prediction_chains(
     predicted_targets = [chain for chain in predicted if chain != predicted_binder]
     if Counter(predicted[chain] for chain in predicted_targets) != Counter(original[chain] for chain in targets):
         raise ChainIdentityError("Input and predicted target chain sequences differ")
+    if saved is not None:
+        saved_targets = saved.get("target_chains")
+        if (saved.get("binder_chain") != predicted_binder or not isinstance(saved_targets, list)
+                or not all(isinstance(chain, str) for chain in saved_targets)
+                or sorted(saved_targets) != sorted(predicted_targets)):
+            raise ChainIdentityError("Archive prediction chain roles differ from the source structure")
     return {
         "binder_chain": predicted_binder,
         "target_chains": predicted_targets,
-        "sequence_sha256": {
-            chain: _sequence_hash(sequence) for chain, sequence in predicted.items()
-        },
+        "sequences": {chain: list(sequence) for chain, sequence in predicted.items()},
     }
